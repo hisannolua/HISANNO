@@ -6835,12 +6835,8 @@ do -- всё в одном блоке, чтобы не копить локаль
 			boxes = { { "TradePlayerList", "Sections", "Players", "SearchFrame", "SearchBox" }, { "TradePlayerList", "Other", "SearchFrame", "SearchBox" } } },
 		Dice = { screen = "ColorDicePlayers", words = { "dice", "challenge", "invite", "request", "send", "play" },
 			boxes = { { "ColorDicePlayers", "Sections", "Players", "SearchFrame", "SearchBox" } } },
-		Duel = { screen = "BatDuelPlayers", words = { "duel", "Дуэль", "ДУЭЛЬ", "дуэль", "challenge", "fight", "invite", "request", "send", "вызов", "Вызов" },
-			boxes = {
-				{ "BatDuelPlayers", "Sections", "Players", "SearchFrame", "SearchBox" },
-				{ "BatDuelPlayers", "Other", "SearchFrame", "SearchBox" },
-				{ "BatDuelPlayers", "SearchFrame", "SearchBox" },
-			} },
+		Duel = { screen = "BatDuelPlayers", words = { "duel", "Дуэль", "ДУЭЛЬ", "дуэль", "challenge", "fight", "invite", "request", "send" },
+			boxes = { { "BatDuelPlayers", "SearchFrame", "SearchBox" } } },
 	}
 	local function follow(object, path)
 		for _, part in ipairs(path) do object = object and object:FindFirstChild(part) end
@@ -6852,23 +6848,6 @@ do -- всё в одном блоке, чтобы не копить локаль
 			object = object.Parent
 		end
 		return true
-	end
-	local function searchBoxes(screen, window)
-		local result, seen = {}, {}
-		local function add(box)
-			if box and box:IsA("TextBox") and box.TextEditable ~= false and shown(box, screen) and not seen[box] then
-				seen[box] = true
-				result[#result + 1] = box
-			end
-		end
-		for _, path in ipairs(window.boxes) do add(follow(screen, path)) end
-		for _, object in ipairs(screen:GetDescendants()) do
-			local parentName = object.Parent and object.Parent.Name or ""
-			if object:IsA("TextBox") and (object.Name:find("Search", 1, true) or parentName:find("Search", 1, true)) then
-				add(object)
-			end
-		end
-		return result
 	end
 	local function typeInto(box, value)
 		if firesignal then
@@ -6912,9 +6891,10 @@ do -- всё в одном блоке, чтобы не копить локаль
 		end
 		return true
 	end
-	local function rowButton(label, screen, words) -- кнопка в строке найденного игрока
+	local function rowButton(label, screen, words, strict) -- кнопка в строке найденного игрока
 		local object, fallback = label, nil
 		while object and object ~= screen do
+			if strict and (object.Name == "Header" or object.Name == "Btns" or object.Name == "Settings") then break end
 			local buttons = {}
 			if object:IsA("GuiButton") then buttons[1] = object end
 			for _, child in ipairs(object:GetDescendants()) do
@@ -6926,12 +6906,15 @@ do -- всё в одном блоке, чтобы не копить локаль
 					if harmless(item) and string.find(describe(item), word, 1, true) then return item end
 				end
 			end
-			for _, item in ipairs(buttons) do
-				if not fallback and harmless(item) then fallback = item end
+			if not strict then
+				for _, item in ipairs(buttons) do
+					if not fallback and harmless(item) then fallback = item end
+				end
 			end
 			if not object.Parent or object.Parent:IsA("ScrollingFrame") then break end
 			object = object.Parent
 		end
+		if strict then return nil end
 		return fallback
 	end
 	local function dumpWindow(screen)
@@ -6967,17 +6950,20 @@ do -- всё в одном блоке, чтобы не копить локаль
 		screen.Enabled = true
 		local inner = screen:FindFirstChild(window.screen)
 		if inner then inner.Visible = true end
-		local boxes = searchBoxes(screen, window)
-		if not target and #boxes > 1 then boxes[1], boxes[2] = boxes[2], boxes[1] end
-		for _, box in ipairs(boxes) do
-			typeInto(box, username)
-			for _ = 1, 10 do
-				task.wait(0.2)
-				local label = findPlayerText(screen, username, display)
-				local button = label and rowButton(label, screen, window.words)
-				if button and click(button) then
-					toast(kind .. ": нажал на @" .. username .. ", проверь окно игры", true)
-					return
+		local paths = window.boxes
+		if not target and paths[2] then paths = { paths[2], paths[1] } end
+		for _, path in ipairs(paths) do
+			local box = follow(screen, path)
+			if box then
+				typeInto(box, username)
+				for _ = 1, 10 do
+					task.wait(0.2)
+					local label = findPlayerText(screen, username, display)
+					local button = label and rowButton(label, screen, window.words, kind == "Duel")
+					if button and click(button) then
+						toast(kind .. ": нажал на @" .. username .. ", проверь окно игры", true)
+						return
+					end
 				end
 			end
 		end
