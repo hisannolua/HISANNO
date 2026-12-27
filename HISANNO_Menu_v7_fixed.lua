@@ -6850,10 +6850,14 @@ do -- всё в одном блоке, чтобы не копить локаль
 		return true
 	end
 	local function typeInto(box, value)
-		pcall(function() box:CaptureFocus() end)
-		box.Text = value
-		pcall(function() box:ReleaseFocus(true) end)
-		if firesignal then pcall(firesignal, box.FocusLost, true) end
+		if firesignal then
+			box.Text = value
+			pcall(firesignal, box.FocusLost, true)
+		else
+			pcall(function() box:CaptureFocus() end)
+			box.Text = value
+			pcall(function() box:ReleaseFocus(true) end)
+		end
 	end
 	local function findPlayerText(screen, username, display)
 		local user, other = string.lower(username), string.lower(display)
@@ -6955,6 +6959,42 @@ do -- всё в одном блоке, чтобы не копить локаль
 
 	local busy = false
 	local function sendThroughWindow(kind, data)
+		-- Captured from the real DUEL button:
+		-- RemoteFunction ReplicatedStorage.Packages.Net.RF_BatDuel/InviteGlobal
+		-- InvokeServer("spike_boss33")
+		if kind == "Duel" then
+			local userId = tonumber(data.OwnerUserId) or 0
+			local target = Players:GetPlayerByUserId(userId)
+			local username = target and target.Name
+			if not username then username = data.OwnerUsername or data.OwnerName end
+			if not username and userId > 0 then
+				local ok, result = pcall(function() return Players:GetNameFromUserIdAsync(userId) end)
+				if ok then username = result end
+			end
+			if not username then username = data.OwnerDisplayName end
+			username = tostring(username or ""):match("^%s*(.-)%s*$"):gsub("^@", "")
+			if username == "" then
+				toast("Duel: не удалось определить username", true)
+				return
+			end
+
+			local packages = ReplicatedStorage:FindFirstChild("Packages")
+			local net = packages and packages:FindFirstChild("Net")
+			local remote = net and net:FindFirstChild("RF_BatDuel/InviteGlobal")
+			if not remote or not remote:IsA("RemoteFunction") then
+				toast("Duel: RemoteFunction RF_BatDuel/InviteGlobal не найден", true)
+				return
+			end
+
+			print("[HISANNO] Duel direct", remote:GetFullName(), username)
+			local ok, err = pcall(function() return remote:InvokeServer(username) end)
+			if not ok then
+				toast("Duel: ошибка InvokeServer: " .. tostring(err), true)
+				return
+			end
+			toast("Duel: отправлено @" .. username, true)
+			return
+		end
 		local userId = tonumber(data.OwnerUserId) or 0
 		local target = Players:GetPlayerByUserId(userId)
 		local display = target and target.DisplayName or tostring(data.OwnerDisplayName)
@@ -6980,9 +7020,8 @@ do -- всё в одном блоке, чтобы не копить локаль
 			local box = follow(screen, path)
 			if box then
 				typeInto(box, username)
-				local attempts = kind == "Duel" and 20 or 10
-				for _ = 1, attempts do
-					task.wait(kind == "Duel" and 0.25 or 0.2)
+				for _ = 1, 10 do
+					task.wait(0.2)
 					local button
 					if kind == "Duel" then
 						button = findDuelButton(screen, userId, username, display)
