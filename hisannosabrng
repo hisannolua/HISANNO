@@ -2994,8 +2994,11 @@ local function setupSniper()
 		return nil
 	end
 
+	local function humanTypeIntoBox(box, code)
+		box.Text = code
+		return true
+	end
 	local function fireSearchEnter(box)
-		pcall(function() box:CaptureFocus() end)
 		if firesignal then
 			local ok = pcall(function() firesignal(box.FocusLost, true, box) end)
 			if ok then return true end
@@ -3059,7 +3062,7 @@ local function setupSniper()
 				toast(kind .. ": видимый SearchBox не найден", true)
 				return
 			end
-			local okText = pcall(function() box.Text = username end)
+			local okText = pcall(function() humanTypeIntoBox(box, username) end)
 			if not okText then
 				toast(kind .. ": не получилось заполнить SearchBox", true)
 				return
