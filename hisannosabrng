@@ -2816,31 +2816,247 @@ local function setupSniper()
 		toast(Flags.sniperOn and "Снайпер включен" or "Снайпер выключен")
 	end)
 
-	-- отправка Dice / Duel / Trade владельцу
-	local cooldown = {}
-	local function sendAction(kind, data)
-		local name = DEFAULT_REMOTES[kind]
-		if not name then return end
-		local userId = tonumber(data.OwnerUserId) or 0
-		local value = userId
-		if Flags.remoteArg ~= "UserId" then
-			value = Players:GetPlayerByUserId(userId)
-			if not value then
-				toast("Игрок на другом сервере, отправить нельзя", true)
-				return
+	local function actionVisible(object)
+		local current = object
+		while current do
+			if current:IsA("GuiObject") and current.Visible == false then return false end
+			if current:IsA("ScreenGui") and current.Enabled == false then return false end
+			current = current.Parent
+		end
+		return true
+	end
+	local function objectAtPath(base, path)
+		local object = base
+		for part in string.gmatch(path, "[^/]+") do
+			if not object then return nil end
+			object = object:FindFirstChild(part)
+		end
+		return object
+	end
+	local ACTION_ROOT_NAMES = {
+		Dice = "ColorDicePlayers",
+		Duel = "BatDuelPlayers",
+		Trade = "TradePlayerList",
+	}
+	local ACTION_MENU_PATHS = {
+		Dice = "LeftCenter/LeftCenter/Buttons/Dice",
+		Duel = "LeftCenter/LeftCenter/Buttons/BatDuel",
+		Trade = "LeftCenter/LeftCenter/Buttons/Trade",
+	}
+	local function findActionRoot(kind)
+		local rootName = ACTION_ROOT_NAMES[kind]
+		if not rootName then return nil end
+		local playerGui = LP:FindFirstChild("PlayerGui")
+		if not playerGui then return nil end
+		return playerGui:FindFirstChild(rootName)
+	end
+	local function actionWindowVisible(root)
+		if not root or not actionVisible(root) then return false end
+		local frame = root:FindFirstChild(root.Name)
+		if frame and frame:IsA("GuiObject") then return actionVisible(frame) end
+		return true
+	end
+	local function actionObjectText(object)
+		if object:IsA("TextButton") then return tostring(object.Text or "") end
+		if object:IsA("ImageButton") then
+			local child = object:FindFirstChild("Txt") or object:FindFirstChild("Text") or object:FindFirstChild("Label")
+			if child then return tostring(child.Text or "") end
+			for _, descendant in ipairs(object:GetDescendants()) do
+				if descendant:IsA("TextLabel") then return tostring(descendant.Text or "") end
 			end
 		end
+		return ""
+	end
+	local ACTION_CYRILLIC_LOWER = {
+		["А"] = "а", ["Б"] = "б", ["В"] = "в", ["Г"] = "г", ["Д"] = "д", ["Е"] = "е", ["Ё"] = "ё",
+		["Ж"] = "ж", ["З"] = "з", ["И"] = "и", ["Й"] = "й", ["К"] = "к", ["Л"] = "л", ["М"] = "м",
+		["Н"] = "н", ["О"] = "о", ["П"] = "п", ["Р"] = "р", ["С"] = "с", ["Т"] = "т", ["У"] = "у",
+		["Ф"] = "ф", ["Х"] = "х", ["Ц"] = "ц", ["Ч"] = "ч", ["Ш"] = "ш", ["Щ"] = "щ", ["Ъ"] = "ъ",
+		["Ы"] = "ы", ["Ь"] = "ь", ["Э"] = "э", ["Ю"] = "ю", ["Я"] = "я",
+	}
+	local function normalizeGuiText(text)
+		local value = string.lower(tostring(text or ""))
+		for upper, lower in pairs(ACTION_CYRILLIC_LOWER) do value = value:gsub(upper, lower) end
+		return value
+	end
+	local function actionMatches(kind, text)
+		local value = normalizeGuiText(text)
+		if value == "players" or value == "history" or value == "settings" or value == "server" or value == "global" then return nil end
+		if kind == "Trade" then
+			if value:find("send", 1, true) then return 1 end
+			if value:find("обмен", 1, true) or value:find("trade", 1, true) then return 2 end
+			return nil
+		end
+		if value:find("дуэль", 1, true) or value:find("duel", 1, true) then return 1 end
+		if value:find("invite", 1, true) or value:find("приглас", 1, true) then return 2 end
+		return nil
+	end
+	local function rowHasUsername(kind, button, root, username)
+		local wanted = normalizeGuiText(username):gsub("^@", "")
+		if wanted == "" then return false end
+		local current = button.Parent
+		while current and current ~= root do
+			local userLabels = 0
+			local actionButtons = 0
+			for _, object in ipairs(current:GetDescendants()) do
+				if object:IsA("TextLabel") and actionVisible(object) then
+					local text = normalizeGuiText(object.Text):gsub("^@", "")
+					if text:find(wanted, 1, true) then userLabels = userLabels + 1 end
+				end
+				if (object:IsA("TextButton") or object:IsA("ImageButton")) and actionVisible(object) then
+					if actionMatches(kind, actionObjectText(object)) then actionButtons = actionButtons + 1 end
+				end
+			end
+			if userLabels > 0 then
+				return userLabels == 1 and actionButtons == 1
+			end
+			current = current.Parent
+		end
+		return false
+	end
+	local function findActionButton(kind, root, username)
+		if not root then return nil end
+		local best, bestRank = nil, math.huge
+		for _, object in ipairs(root:GetDescendants()) do
+			if (object:IsA("TextButton") or object:IsA("ImageButton")) and actionVisible(object) then
+				local rank = actionMatches(kind, actionObjectText(object))
+				if rank and rank < bestRank and rowHasUsername(kind, object, root, username) then
+					best, bestRank = object, rank
+				end
+			end
+		end
+		return best
+	end
+	local function clickActionButton(button)
+		if not button then return false end
+		if typeof(fireclick) == "function" then
+			local ok = pcall(fireclick, button)
+			if ok then return true end
+		end
+		if typeof(firesignal) == "function" then
+			local ok = pcall(firesignal, button.Activated)
+			if ok then return true end
+			ok = pcall(firesignal, button.MouseButton1Click)
+			if ok then return true end
+		end
+		local ok = pcall(function() button.Activated:Fire() end)
+		if ok then return true end
+		return pcall(function() button.MouseButton1Click:Fire() end)
+	end
+	local function findActionSearchBox(kind)
+		local root = findActionRoot(kind)
+		if not root or not actionWindowVisible(root) then return nil end
+		local fallback = nil
+		for _, object in ipairs(root:GetDescendants()) do
+			if object:IsA("TextBox") and object.Name == "SearchBox" and actionVisible(object) then
+				local path = object:GetFullName()
+				if path:find(".Sections.Players.", 1, true) then return object end
+				fallback = fallback or object
+			end
+		end
+		return fallback
+	end
+	local function openActionMenu(kind)
+		if actionWindowVisible(findActionRoot(kind)) then return true end
+		local path = ACTION_MENU_PATHS[kind]
+		local playerGui = LP:FindFirstChild("PlayerGui")
+		if not path or not playerGui then return false end
+		local button = objectAtPath(playerGui, path)
+		if not button or not actionVisible(button) or not clickActionButton(button) then return false end
+		task.wait(0.25)
+		return actionWindowVisible(findActionRoot(kind))
+	end
+	local function ensureActionSearchBox(kind)
+		local box = findActionSearchBox(kind)
+		if box then return box end
+		local root = findActionRoot(kind)
+		local buttons = root and root:FindFirstChild("Btns", true)
+		local tabName = kind == "Duel" and "Global" or "All"
+		local tab = buttons and buttons:FindFirstChild(tabName)
+		if tab and actionVisible(tab) and clickActionButton(tab) then
+			task.wait(0.25)
+			return findActionSearchBox(kind)
+		end
+		return nil
+	end
+
+	local function fireSearchEnter(box)
+		pcall(function() box:CaptureFocus() end)
+		if firesignal then
+			local ok = pcall(function() firesignal(box.FocusLost, true, box) end)
+			if ok then return true end
+		end
+		if fireevent then
+			local ok = pcall(function() fireevent(box.FocusLost, true, box) end)
+			if ok then return true end
+		end
+		return pcall(function() box.FocusLost:Fire(true, box) end)
+	end
+
+	-- Dice / Duel / Trade: use only visible game GUI controls.  No remote
+	-- names or payloads are guessed here.
+	local cooldown = {}
+	local function sendAction(kind, data)
+		if kind ~= "Dice" and kind ~= "Duel" and kind ~= "Trade" then return end
+		if type(data) ~= "table" then data = {} end
+		local userId = tonumber(data.OwnerUserId) or 0
 		local key = kind .. userId
 		if cooldown[key] and os.clock() - cooldown[key] < 3 then return end
 		cooldown[key] = os.clock()
 		task.spawn(function()
-			local remote = findSelectedRemoteFunction(name)
-			if not remote then
-				toast(kind .. ": выбранный RemoteFunction не найден", true)
+			local username = tostring(data.OwnerUsername or data.OwnerName or "")
+			if userId > 0 and username == "" then
+				local ok, value = pcall(function() return Players:GetNameFromUserIdAsync(userId) end)
+				if ok and value then username = tostring(value) end
+			end
+			if username == "" then username = tostring(data.OwnerDisplayName or "") end
+			username = username:match("^%s*(.-)%s*$") or ""
+			username = username:gsub("^@", "")
+			if username == "" then
+				toast(kind .. ": не удалось определить username", true)
 				return
 			end
-			local ok = pcall(function() remote:InvokeServer(value) end)
-			toast(ok and (kind .. " отправлен: " .. tostring(data.OwnerDisplayName)) or (kind .. ": не получилось, проверь remote"), true)
+
+			local okOpen, opened = pcall(openActionMenu, kind)
+			if not okOpen or not opened then
+				toast(kind .. ": открой меню игроков вручную", true)
+				return
+			end
+			local okBox, box = pcall(ensureActionSearchBox, kind)
+			if not okBox or not box then
+				toast(kind .. ": видимый SearchBox не найден", true)
+				return
+			end
+			local searchUsername = username
+			if kind == "Duel" then searchUsername = "@" .. username end
+			local okText = pcall(function() box.Text = searchUsername end)
+			if not okText then
+				toast(kind .. ": не получилось заполнить SearchBox", true)
+				return
+			end
+			task.wait(0.05)
+			local entered = fireSearchEnter(box)
+
+			local button = nil
+			for _ = 1, 20 do
+				local root = findActionRoot(kind)
+				local okFind, foundButton = pcall(findActionButton, kind, root, username)
+				if okFind and foundButton then
+					button = foundButton
+					break
+				end
+				task.wait(0.1)
+			end
+			if not button then
+				toast(kind .. ": видимая кнопка отправки не найдена (Enter=" .. tostring(entered) .. ")", true)
+				return
+			end
+			local okClick, clicked = pcall(clickActionButton, button)
+			if okClick and clicked then
+				toast(kind .. ": нажата видимая кнопка отправки", true)
+			else
+				toast(kind .. ": не удалось нажать кнопку отправки", true)
+			end
 		end)
 	end
 
