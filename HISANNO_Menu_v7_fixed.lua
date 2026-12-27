@@ -6835,7 +6835,7 @@ do -- всё в одном блоке, чтобы не копить локаль
 			boxes = { { "TradePlayerList", "Sections", "Players", "SearchFrame", "SearchBox" }, { "TradePlayerList", "Other", "SearchFrame", "SearchBox" } } },
 		Dice = { screen = "ColorDicePlayers", words = { "dice", "challenge", "invite", "request", "send", "play" },
 			boxes = { { "ColorDicePlayers", "Sections", "Players", "SearchFrame", "SearchBox" } } },
-		Duel = { screen = "BatDuelPlayers", words = { "duel", "Дуэль", "ДУЭЛЬ", "дуэль", "challenge", "fight", "invite", "request", "send" },
+		Duel = { screen = "BatDuelPlayers", words = { "duel", "challenge", "fight", "invite", "request", "send" },
 			boxes = { { "BatDuelPlayers", "SearchFrame", "SearchBox" } } },
 	}
 	local function follow(object, path)
@@ -6891,10 +6891,9 @@ do -- всё в одном блоке, чтобы не копить локаль
 		end
 		return true
 	end
-	local function rowButton(label, screen, words, strict) -- кнопка в строке найденного игрока
+	local function rowButton(label, screen, words) -- кнопка в строке найденного игрока
 		local object, fallback = label, nil
 		while object and object ~= screen do
-			if strict and (object.Name == "Header" or object.Name == "Btns" or object.Name == "Settings") then break end
 			local buttons = {}
 			if object:IsA("GuiButton") then buttons[1] = object end
 			for _, child in ipairs(object:GetDescendants()) do
@@ -6906,16 +6905,45 @@ do -- всё в одном блоке, чтобы не копить локаль
 					if harmless(item) and string.find(describe(item), word, 1, true) then return item end
 				end
 			end
-			if not strict then
-				for _, item in ipairs(buttons) do
-					if not fallback and harmless(item) then fallback = item end
-				end
+			for _, item in ipairs(buttons) do
+				if not fallback and harmless(item) then fallback = item end
 			end
 			if not object.Parent or object.Parent:IsA("ScrollingFrame") then break end
 			object = object.Parent
 		end
-		if strict then return nil end
 		return fallback
+	end
+	local function findDuelButton(screen, userId, username, display)
+		local inner = screen:FindFirstChild("BatDuelPlayers")
+		local list = inner and inner:FindFirstChild("LocalList")
+		if not list then return nil end
+		local function sendFromRow(row)
+			local fill = row and row:FindFirstChild("Fill")
+			local send = fill and fill:FindFirstChild("Send")
+			if not send or not send:IsA("GuiButton") or not shown(send, screen) then return nil end
+			for _, child in ipairs(send:GetDescendants()) do
+				if child:IsA("TextLabel") and string.lower(child.Text) == "duel" then return send end
+			end
+			return nil
+		end
+		local byId = list:FindFirstChild(tostring(userId or ""))
+		local sent = byId and sendFromRow(byId)
+		if sent then return sent end
+		local user = (string.lower(tostring(username or "")):gsub("^@", ""))
+		local other = (string.lower(tostring(display or "")):gsub("^@", ""))
+		if user == "" and other == "" then return nil end
+		for _, row in ipairs(list:GetChildren()) do
+			local fill = row:FindFirstChild("Fill")
+			local label = fill and fill:FindFirstChild("Username")
+			if label and shown(label, screen) then
+				local value = string.lower(label.Text)
+				if value == "@" .. user or value == user or value == "@" .. other or value == other then
+					local send = sendFromRow(row)
+					if send then return send end
+				end
+			end
+		end
+		return nil
 	end
 	local function dumpWindow(screen)
 		local lines = { screen.Name }
@@ -6958,8 +6986,13 @@ do -- всё в одном блоке, чтобы не копить локаль
 				typeInto(box, username)
 				for _ = 1, 10 do
 					task.wait(0.2)
-					local label = findPlayerText(screen, username, display)
-					local button = label and rowButton(label, screen, window.words, kind == "Duel")
+					local button
+					if kind == "Duel" then
+						button = findDuelButton(screen, userId, username, display)
+					else
+						local label = findPlayerText(screen, username, display)
+						button = label and rowButton(label, screen, window.words)
+					end
 					if button and click(button) then
 						toast(kind .. ": нажал на @" .. username .. ", проверь окно игры", true)
 						return
