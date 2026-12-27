@@ -1272,14 +1272,28 @@ local function playSniperSound()
 	local id = tostring(Flags.sniperSoundId or DEFAULT_SNIPER_SOUND_ID):gsub("%s+", "")
 	id = id:match("^rbxassetid://(%d+)$") or id
 	if not id:match("^%d+$") then id = DEFAULT_SNIPER_SOUND_ID end
-	pcall(function()
-		if not sniperSoundObject or not sniperSoundObject.Parent then
-			sniperSoundObject = new("Sound", { Parent = gui })
+	task.spawn(function()
+		local ok, err = pcall(function()
+			if not sniperSoundObject or not sniperSoundObject.Parent then
+				sniperSoundObject = new("Sound", { Parent = gui })
+			end
+			local sound = sniperSoundObject
+			if sound.Playing then sound:Stop() end
+			sound.SoundId = "rbxassetid://" .. id
+			sound.Volume = 1
+			local contentProvider = game:GetService("ContentProvider")
+			if contentProvider and contentProvider.PreloadAsync then
+				local preloadOk, preloadErr = pcall(function()
+					contentProvider:PreloadAsync({ sound })
+				end)
+				if not preloadOk then print("[HISANNO] sound preload:", preloadErr) end
+			end
+			sound:Play()
+		end)
+		if not ok then
+			print("[HISANNO] sound error:", err)
+			toast("Не получилось воспроизвести звук: " .. tostring(err), true)
 		end
-		if sniperSoundObject.Playing then sniperSoundObject:Stop() end
-		sniperSoundObject.SoundId = "rbxassetid://" .. id
-		sniperSoundObject.Volume = 1
-		sniperSoundObject:Play()
 	end)
 end
 
@@ -2993,8 +3007,8 @@ local function setupSniper()
 		return pcall(function() box.FocusLost:Fire(true, box) end)
 	end
 
-	-- Dice / Duel / Trade: use only visible game GUI controls.  No remote
-	-- names or payloads are guessed here.
+	-- Duel uses the captured direct RemoteFunction. Dice and Trade keep
+	-- their existing action behavior.
 	local cooldown = {}
 	local function sendAction(kind, data)
 		if kind ~= "Dice" and kind ~= "Duel" and kind ~= "Trade" then return end
@@ -3017,6 +3031,24 @@ local function setupSniper()
 				return
 			end
 
+			if kind == "Duel" then
+				local packages = ReplicatedStorage:FindFirstChild("Packages")
+				local net = packages and packages:FindFirstChild("Net")
+				local remote = net and net:FindFirstChild("RF_BatDuel/InviteGlobal")
+				if not remote or not remote:IsA("RemoteFunction") then
+					toast("Duel: RemoteFunction RF_BatDuel/InviteGlobal не найден", true)
+					return
+				end
+				print("[HISANNO] Duel direct", remote:GetFullName(), username)
+				local ok, err = pcall(function() return remote:InvokeServer(username) end)
+				if not ok then
+					toast("Duel: ошибка InvokeServer: " .. tostring(err), true)
+				else
+					toast("Duel: отправлено @" .. username, true)
+				end
+				return
+			end
+
 			local okOpen, opened = pcall(openActionMenu, kind)
 			if not okOpen or not opened then
 				toast(kind .. ": открой меню игроков вручную", true)
@@ -3027,9 +3059,7 @@ local function setupSniper()
 				toast(kind .. ": видимый SearchBox не найден", true)
 				return
 			end
-			local searchUsername = username
-			if kind == "Duel" then searchUsername = "@" .. username end
-			local okText = pcall(function() box.Text = searchUsername end)
+			local okText = pcall(function() box.Text = username end)
 			if not okText then
 				toast(kind .. ": не получилось заполнить SearchBox", true)
 				return
@@ -3262,8 +3292,7 @@ local function setupSniper()
 	local input = textBox(line, "Своё название брейнрота", { Position = UDim2.fromOffset(6, 5), Size = UDim2.new(1, -136, 0, 30) })
 	local add, addStyle = pillButton(line, "Добавить", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(112, 28) })
 	local second = newRow(setup, 40)
-	local customText = text(second, "", 11, MIST, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -140, 1, 0) })
-	local clear = pillButton(second, "Очистить", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(112, 28) })
+	local customText = text(second, "", 11, MIST, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -24, 1, 0) })
 	local function drawCustom()
 		customText.Text = #Flags.targets > 0 and ("Свои: " .. table.concat(Flags.targets, ", ")) or "Своих названий пока нет"
 		update()
@@ -3279,11 +3308,6 @@ local function setupSniper()
 	end
 	connect(add.Activated, addTarget)
 	connect(input.FocusLost, function(enter) if enter then addTarget() end end)
-	connect(clear.Activated, function()
-		Flags.targets = {}
-		save()
-		drawCustom()
-	end)
 	paint(function()
 		addStyle(true)
 		drawCustom()
@@ -3296,34 +3320,8 @@ local function setupSniper()
 		announce(data, "OG")
 	end)
 
-	-- Только три выбранных RemoteFunction; отправка строго по кнопке
-	local buttons = newSection(sniper, "Кнопки Dice, Duel, Trade", "Только выбранные RF; отправка по нажатию", "send", true)
-	for _, kind in ipairs({ "Dice", "Duel", "Trade" }) do
-		local holderRow = newRow(buttons, 40)
-		text(holderRow, kind, 12, WHITE, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(0, 54, 1, 0), Font = Enum.Font.GothamBold })
-		local path = DEFAULT_REMOTES[kind]
-		local id = "remote" .. kind
-		Defaults[id] = path
-		Flags[id] = path
-		textBox(holderRow, path, {
-			Position = UDim2.fromOffset(70, 5), Size = UDim2.new(1, -78, 0, 30),
-			Text = path, TextEditable = false,
-		})
-	end
-	addChoice(buttons, "remoteArg", "Что передавать ремоуту", { "Игрока", "UserId" }, "Игрока")
-	addAction(buttons, "Скопировать выбранные ремоуты", "Скопировать", function()
-		local list = {}
-		for _, path in ipairs(REMOTE_FUNCTION_PATHS) do
-			local remote = findSelectedRemoteFunction(path)
-			table.insert(list, path .. " | " .. (remote and remote.ClassName or "не найден"))
-		end
-		local boardRemote = findRemoteAtPath("Liveboard/NewEntry", "RemoteEvent")
-		table.insert(list, "Liveboard/NewEntry | " .. (boardRemote and boardRemote.ClassName or "не найден"))
-		copy(table.concat(list, "\n"), "Скопировано ремоутов: " .. #list)
-	end)
-
 	-- находки и настройки на двух экранах
-	settingBlocks = { setup.body.Parent, buttons.body.Parent }
+	settingBlocks = { setup.body.Parent }
 	local function applyView()
 		for _, object in ipairs(settingBlocks) do object.Visible = showSettings end
 		for _, uid in ipairs(order) do entries[uid].object.Visible = not showSettings end
@@ -3340,8 +3338,8 @@ local function setupSniper()
 	end)
 	applyView()
 
-	-- RemoteEvent используются только для приёма находок. Отправка остаётся
-	-- строго за тремя выбранными RemoteFunction выше.
+	-- RemoteEvent используются только для приёма находок. Duel отправляется
+	-- напрямую; Dice и Trade сохраняют прежнее поведение.
 	local function connectEvent(path, remote)
 		if not remote or not remote:IsA("RemoteEvent") then return false end
 		local known = remoteEvents[path]
