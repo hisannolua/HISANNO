@@ -6850,14 +6850,10 @@ do -- всё в одном блоке, чтобы не копить локаль
 		return true
 	end
 	local function typeInto(box, value)
-		if firesignal then
-			box.Text = value
-			pcall(firesignal, box.FocusLost, true)
-		else
-			pcall(function() box:CaptureFocus() end)
-			box.Text = value
-			pcall(function() box:ReleaseFocus(true) end)
-		end
+		pcall(function() box:CaptureFocus() end)
+		box.Text = value
+		pcall(function() box:ReleaseFocus(true) end)
+		if firesignal then pcall(firesignal, box.FocusLost, true) end
 	end
 	local function findPlayerText(screen, username, display)
 		local user, other = string.lower(username), string.lower(display)
@@ -6984,8 +6980,9 @@ do -- всё в одном блоке, чтобы не копить локаль
 			local box = follow(screen, path)
 			if box then
 				typeInto(box, username)
-				for _ = 1, 10 do
-					task.wait(0.2)
+				local attempts = kind == "Duel" and 20 or 10
+				for _ = 1, attempts do
+					task.wait(kind == "Duel" and 0.25 or 0.2)
 					local button
 					if kind == "Duel" then
 						button = findDuelButton(screen, userId, username, display)
