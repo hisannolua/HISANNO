@@ -1002,6 +1002,211 @@ local function ding()
 	end)
 end
 
+local function moneyText(value) -- 1500 -> 1.5K, 2500000 -> 2.5M, 10000000000 -> 10B
+	if value >= 1000000000 then return string.format("%g", math.floor(value / 100000000) / 10) .. "B" end
+	if value >= 1000000 then return string.format("%g", math.floor(value / 100000) / 10) .. "M" end
+	if value >= 1000 then return string.format("%g", math.floor(value / 100) / 10) .. "K" end
+	return tostring(value)
+end
+-- Отдельные popup'ы для выбора параметров Auto Fuse.
+-- Helper живёт в do-block, чтобы не раздувать общий список locals.
+do
+	local activePopup = nil
+
+	local function closePopup()
+		if activePopup then
+			local old = activePopup
+			activePopup = nil
+			old:Destroy()
+		end
+	end
+
+	connect(UIS.InputBegan, function(input, busy)
+		if not busy and activePopup and input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode == Enum.KeyCode.Escape then
+			closePopup()
+		end
+	end)
+
+	function Internal._openPopup(title, width, height)
+		closePopup()
+		local layer = frame(gui, nil, {
+			Name = "HISANNO_Popup", Size = UDim2.fromScale(1, 1), BackgroundColor3 = INK,
+			BackgroundTransparency = 0.55, Active = true, ZIndex = 100,
+		})
+		local card = frame(layer, 18, {
+			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromOffset(width, height), BackgroundColor3 = rgb(12, 12, 18), ZIndex = 1,
+		})
+		stroke(card, WHITE, 1.5, 0.35)
+		text(card, title, 15, WHITE, {
+			Position = UDim2.fromOffset(14, 11), Size = UDim2.new(1, -58, 0, 22), Font = Enum.Font.GothamBlack,
+		})
+		local close
+		close = function()
+			if activePopup == layer then activePopup = nil end
+			layer:Destroy()
+		end
+		local closePress, closeStyle = pillButton(card, "X", {
+			AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 10), Size = UDim2.fromOffset(28, 26), ZIndex = 3,
+		})
+		closeStyle(false)
+		connect(closePress.Activated, close)
+		local body = frame(card, nil, {
+			Position = UDim2.fromOffset(14, 44), Size = UDim2.new(1, -28, 1, -56),
+			BackgroundTransparency = 1, ZIndex = 2,
+		})
+		activePopup = layer
+		return body, close
+	end
+
+	function Internal._addPopupChoice(section, id, title, options, default, kind)
+		kind = kind == "multi" and "multi" or "single"
+		local line = newRow(section, 50)
+		text(line, title, 11, WHITE, { Position = UDim2.fromOffset(12, 4), Size = UDim2.new(1, -24, 0, 17) })
+		local summary = text(line, "", 9, MIST, {
+			Position = UDim2.fromOffset(12, 25), Size = UDim2.new(1, -142, 0, 16), TextTruncate = Enum.TextTruncate.AtEnd,
+		})
+		local press, style = pillButton(line, "Choose", {
+			AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0.5, 0), Size = UDim2.fromOffset(100, 28),
+		})
+		style(false)
+		Defaults[id] = default
+
+		local function optionLabel(option)
+			return type(option) == "table" and tostring(option.label) or tostring(option)
+		end
+		local function optionValue(option)
+			return type(option) == "table" and option.value or option
+		end
+		local function normalize(value)
+			if kind == "single" then
+				local number = tonumber(value)
+				if number then return math.max(0, math.floor(number)) end
+				for _, option in ipairs(options) do
+					if tostring(optionValue(option)) == tostring(value) or optionLabel(option) == tostring(value) then
+						return tonumber(optionValue(option)) or default
+					end
+				end
+				return default
+			end
+			local result = {}
+			if type(value) == "string" then
+				for _, option in ipairs(options) do
+					if optionLabel(option) == value then result[value] = true end
+				end
+			elseif type(value) == "table" then
+				for _, option in ipairs(options) do
+					local name = optionLabel(option)
+					if value[name] == true then result[name] = true end
+					for _, entry in ipairs(value) do
+						if entry == name then result[name] = true end
+					end
+				end
+			end
+			return result
+		end
+		local function caption()
+			local value = Flags[id]
+			if kind == "single" then
+				for _, option in ipairs(options) do
+					if tonumber(optionValue(option)) == tonumber(value) then return optionLabel(option) end
+				end
+				if tonumber(value) == 0 then return "No limit" end
+				return moneyText(tonumber(value) or default)
+			end
+			local selected = normalize(value)
+			local names = {}
+			for _, option in ipairs(options) do
+				local name = optionLabel(option)
+				if selected[name] then names[#names + 1] = name end
+			end
+			if #names == 0 then return "None selected" end
+			if #names == #options then return "All rarities" end
+			return table.concat(names, ", ")
+		end
+		local function set(value)
+			if value == nil then value = default end
+			Flags[id] = normalize(value)
+			summary.Text = caption()
+			fire(id, Flags[id])
+		end
+		set(Flags[id])
+		Controls[id] = set
+
+		connect(press.Activated, function()
+			local multi = kind == "multi"
+			local rows = math.ceil(#options / 2)
+			local gridHeight = rows * 32 - 4
+			local popupWidth = multi and 340 or 320
+			local popupHeight = 56 + gridHeight + 12 + (multi and 42 or 0)
+			local body, close = Internal._openPopup(title, popupWidth, popupHeight)
+			local columnWidth = multi and 140 or 132
+			local scroll = new("ScrollingFrame", {
+				Size = UDim2.new(1, 0, 1, multi and -42 or 0), BackgroundTransparency = 1,
+				ScrollBarThickness = 2, ScrollBarImageColor3 = WHITE, ScrollBarImageTransparency = 0.55,
+				ScrollingDirection = Enum.ScrollingDirection.Y, CanvasSize = UDim2.new(), Parent = body,
+			})
+			new("UIGridLayout", {
+				CellSize = UDim2.fromOffset(columnWidth, 28), CellPadding = UDim2.fromOffset(6, 4),
+				SortOrder = Enum.SortOrder.LayoutOrder, Parent = scroll,
+			})
+			local styles = {}
+			local function draw()
+				local selected = normalize(Flags[id])
+				for name, item in pairs(styles) do
+					if multi then
+						item.style(selected[name] == true)
+					else
+						item.style(tonumber(optionValue(item.option)) == tonumber(selected))
+					end
+				end
+			end
+			for index, option in ipairs(options) do
+				local name = optionLabel(option)
+				local optionPress, optionStyle = pillButton(scroll, name, { Size = UDim2.fromOffset(columnWidth, 28), LayoutOrder = index })
+				styles[name] = { style = optionStyle, option = option }
+				connect(optionPress.Activated, function()
+					if multi then
+						local selected = normalize(Flags[id])
+						selected[name] = not selected[name]
+						set(selected)
+						save()
+						draw()
+					else
+						set(optionValue(option))
+						save()
+						close()
+					end
+				end)
+			end
+			scroll.CanvasSize = UDim2.fromOffset(0, gridHeight)
+			if multi then
+				local actions = frame(body, nil, {
+					AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0),
+					Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1,
+				})
+				list(actions, 4, true)
+				local function bulk(all)
+					local selected = {}
+					if all then
+						for _, option in ipairs(options) do selected[optionLabel(option)] = true end
+					end
+					set(selected)
+					save()
+					draw()
+				end
+				local allPress = pillButton(actions, "Select all", { Size = UDim2.new(1 / 3, -4, 1, 0) })
+				local clearPress = pillButton(actions, "Clear", { Size = UDim2.new(1 / 3, -4, 1, 0) })
+				local donePress = pillButton(actions, "Done", { Size = UDim2.new(1 / 3, -4, 1, 0) })
+				connect(allPress.Activated, function() bulk(true) end)
+				connect(clearPress.Activated, function() bulk(false) end)
+				connect(donePress.Activated, close)
+			end
+			draw()
+		end)
+	end
+end
+
 local function build() -- отдельная функция: лимит локальных переменных
 -- Вкладки -------------------------------------------------------------------
 group("MAIN")
@@ -1055,6 +1260,421 @@ do
 		text(hint, "Put photo.png into the folder " .. CONFIG.Folder .. " to use it as the background", 11, MIST, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -24, 1, 0), TextWrapped = true })
 	end
 end
+
+-- Auto Fuse / Auto Taco: одни событийные циклы, без бесконечных кликов -------
+local function setupAutoFeatures()
+	local rs = game:GetService("ReplicatedStorage")
+	local fuse = {
+		enabled = false, generation = 0, busyUntil = 0, started = false,
+		signature = nil, claimed = nil, paused = false, skipAt = 0,
+		net = nil, startRemote = nil, claimRemote = nil, fuseConfig = nil, rollConfig = nil,
+		modulesAt = -100, maxIncome = tonumber(Flags.fuseMaxIncome) or 30000000,
+		rarity = Flags.fuseRarity or { Secret = true }, remotes = setmetatable({}, { __mode = "k" }),
+		globalHolders = setmetatable({}, { __mode = "k" }), restores = {},
+	}
+	local taco = {
+		enabled = false, generation = 0, busyUntil = 0, method = Flags.tacoMethod or "Instant",
+		handled = setmetatable({}, { __mode = "k" }),
+	}
+	local scanRemotes
+
+	local function loadModule(name)
+		local ok, value = pcall(function()
+			local direct = rs:FindFirstChild(name)
+			if direct then return require(direct) end
+			local packages = rs:FindFirstChild("Packages")
+			local child = packages and packages:FindFirstChild(name)
+			if child then return require(child) end
+			return nil
+		end)
+		return ok and value or nil
+	end
+
+	local function findRemote(name)
+		local ok, value = pcall(function()
+			local direct = rs:FindFirstChild(name)
+			if direct and direct:IsA("RemoteFunction") then return direct end
+			local packages = rs:FindFirstChild("Packages")
+			local child = packages and packages:FindFirstChild(name)
+			if child and child:IsA("RemoteFunction") then return child end
+			local folder, action = name:match("^(.-)/(.-)$")
+			local parent = nil
+			if folder then
+				parent = rs:FindFirstChild(folder)
+				if not parent and packages then parent = packages:FindFirstChild(folder) end
+			end
+			local nested = parent and parent:FindFirstChild(action)
+			if nested and nested:IsA("RemoteFunction") then return nested end
+			return nil
+		end)
+		return ok and value or nil
+	end
+
+	local function remoteFromNet(name)
+		if fuse.net then
+			local ok, value = pcall(function() return fuse.net:RemoteFunction(name) end)
+			if ok and value then return value end
+		end
+		return findRemote(name)
+	end
+
+	local function refreshModules(force)
+		local now = os.clock()
+		if not force and now - fuse.modulesAt < 5 then return end
+		fuse.modulesAt = now
+		if not fuse.net then fuse.net = loadModule("Net") end
+		if not fuse.fuseConfig then fuse.fuseConfig = loadModule("FuseConfig") end
+		if not fuse.rollConfig then fuse.rollConfig = loadModule("RollConfig") end
+		if not fuse.startRemote then fuse.startRemote = remoteFromNet("Fuse/Start") end
+		if not fuse.claimRemote then fuse.claimRemote = remoteFromNet("Fuse/Claim") end
+	end
+
+	local function invoke(remote, ...)
+		if not remote then return false end
+		local args = { ... }
+		task.spawn(function()
+			pcall(function() return remote:InvokeServer((unpack or table.unpack)(args)) end)
+		end)
+		return true
+	end
+
+	local function labelIncome(name)
+		local playerGui = LP:FindFirstChild("PlayerGui")
+		local index = playerGui and playerGui:FindFirstChild("Index")
+		local nested = index and index:FindFirstChild("Index")
+		local content = nested and nested:FindFirstChild("Content")
+		local holder = content and content:FindFirstChild("Holder")
+		local list = holder and holder:FindFirstChild("List")
+		local row = list and list:FindFirstChild(name)
+		local label = row and row:FindFirstChild("IncomeLabel")
+		if not label or not label:IsA("TextLabel") then return nil end
+		local value = label.Text:gsub(",", "")
+		local number, suffix = value:match("%$([%d%.]+)([KkMmBbTt]?)")
+		if not number then return nil end
+		local multiplier = 1
+		suffix = suffix:upper()
+		if suffix == "K" then multiplier = 1000
+		elseif suffix == "M" then multiplier = 1000000
+		elseif suffix == "B" then multiplier = 1000000000
+		elseif suffix == "T" then multiplier = 1000000000000 end
+		return (tonumber(number) or 0) * multiplier
+	end
+
+	local function itemIncome(item)
+		local fromLabel = labelIncome(item.Name)
+		if fromLabel then return fromLabel end
+		if not fuse.rollConfig then return nil end
+		local ok, value = pcall(function()
+			return fuse.rollConfig.GetItemIncome(item.Value, item:GetAttribute("Mutation"), item:GetAttribute("Traits"))
+		end)
+		if ok and type(value) == "number" then return value end
+		return nil
+	end
+
+	local function itemRarity(item)
+		if fuse.rollConfig then
+			local ok, animal = pcall(function() return fuse.rollConfig.GetAnimal(item.Value) end)
+			if ok and animal then
+				local ok2, rarity = pcall(function() return animal:GetAttribute("Rarity") end)
+				if ok2 and rarity ~= nil then return tostring(rarity) end
+			end
+		end
+		local rarity = item:GetAttribute("Rarity")
+		return rarity ~= nil and tostring(rarity) or nil
+	end
+
+	local function rarityAllowed(rarity)
+		local selected = fuse.rarity
+		if not selected or selected == "" or selected == "All" then return true end
+		if rarity == nil then return false end
+		if type(selected) == "table" then
+			if selected[rarity] == true then return true end
+			for _, name in ipairs(selected) do
+				if name == rarity then return true end
+			end
+			return false
+		end
+		return tostring(selected) == tostring(rarity)
+	end
+
+	local function eligibleItems()
+		local result = {}
+		local inventory = LP:FindFirstChild("Inventory")
+		if not inventory and LP.Character then inventory = LP.Character:FindFirstChild("Inventory") end
+		if not inventory then return result end
+		for _, item in ipairs(inventory:GetChildren()) do
+			if item:IsA("StringValue") and item:GetAttribute("Limited") ~= true and item:GetAttribute("Equipped") ~= true then
+				if rarityAllowed(itemRarity(item)) then
+					local income = itemIncome(item)
+					if income and (fuse.maxIncome <= 0 or income <= fuse.maxIncome) then
+						table.insert(result, { item = item, income = income })
+					elseif not income and fuse.maxIncome <= 0 then
+						table.insert(result, { item = item, income = 0 })
+					end
+				end
+			end
+		end
+		table.sort(result, function(a, b) return a.income < b.income end)
+		return result
+	end
+
+	local function fuseSignature(value)
+		return value == nil and "none" or tostring(value)
+	end
+
+	local function fuseStep()
+		local ok, endValue = pcall(function() return LP:GetAttribute("FuseEnds") end)
+		if not ok then return end
+		local signature = fuseSignature(endValue)
+		local now = os.clock()
+		if signature ~= fuse.signature then
+			local previous = fuse.signature
+			fuse.signature = signature
+			fuse.claimed = nil
+			-- A new active fuse, or leaving an old active fuse, permits a new Start.
+			-- While Start is awaiting a nil attribute, keep its request in flight.
+			if type(endValue) == "number" or (previous ~= nil and previous ~= "none") then
+				fuse.started = false
+			end
+		end
+		if fuse.paused then
+			if now < fuse.busyUntil then return end
+			fuse.paused = false
+			fuse.started = false
+		end
+		refreshModules()
+		if now < fuse.busyUntil then return end
+		if type(endValue) == "number" then
+			-- Claim is notification-only: FuseEnds tracks the cycle, but the
+			-- near-end timer must not invoke Fuse/Claim by itself.
+			fuse.started = false
+			return
+		end
+		-- Do not send Start repeatedly while the server is creating FuseEnds.
+		-- If that request times out, allow one retry instead of sticking forever.
+		if fuse.started then
+			if now < fuse.busyUntil then return end
+			fuse.started = false
+		end
+		local items = eligibleItems()
+		local slots = fuse.fuseConfig and tonumber(fuse.fuseConfig.MaxSlots) or 4
+		slots = math.max(1, math.floor(slots or 4))
+		if #items < slots or not fuse.startRemote then return end
+		local names = {}
+		for index = 1, slots do names[index] = items[index].item.Name end
+		fuse.started = true
+		fuse.busyUntil = now + 3
+		invoke(fuse.startRemote, names)
+		toast("Auto Fuse: start " .. slots .. " items", true)
+	end
+
+	local function setFuse(on)
+		on = on == true
+		if fuse.enabled == on then return end
+		fuse.enabled = on
+		fuse.generation = fuse.generation + 1
+		fuse.started = false
+		fuse.claimed = nil
+		fuse.paused = false
+		fuse.skipAt = 0
+		fuse.signature = nil
+		fuse.busyUntil = 0
+		if not on then return end
+		task.spawn(function()
+			if scanRemotes then scanRemotes() end
+		end)
+		refreshModules(true)
+		local generation = fuse.generation
+		task.spawn(function()
+			while fuse.enabled and generation == fuse.generation do
+				task.wait(0.75)
+				if fuse.enabled and generation == fuse.generation then fuseStep() end
+			end
+		end)
+	end
+
+	local function isSkipMessage(value, depth)
+		if type(value) == "string" then
+			local lower = value:lower()
+			local skipped = lower:find("skipped your fuse machine", 1, true)
+			local soft = lower:find("autoskipsoft", 1, true) and lower:find("fuse", 1, true)
+			return skipped ~= nil or soft ~= nil
+		end
+		if type(value) ~= "table" or (depth or 0) >= 2 then return false end
+		for _, child in pairs(value) do
+			if isSkipMessage(child, (depth or 0) + 1) then return true end
+		end
+		return false
+	end
+
+	-- RE_ServerNotify args: "JumpScare Skipped Your Fuse Machine!" | Color3 | "AutoSkipSoft"
+	local function onFuseNotify(...)
+		if not fuse.enabled or fuse.paused then return end
+		for index = 1, select("#", ...) do
+			if isSkipMessage(select(index, ...), 0) then
+				local ok, endValue = pcall(function() return LP:GetAttribute("FuseEnds") end)
+				if not ok then return end
+				local signature = fuseSignature(endValue)
+				local now = os.clock()
+				if now - fuse.skipAt < 2 then return end
+				if type(endValue) == "number" and fuse.claimed == signature then return end
+				refreshModules(true)
+				if not fuse.claimRemote then
+					toast("Auto Fuse: Claim remote not found", true)
+					return
+				end
+				fuse.skipAt = now
+				fuse.signature = signature
+				fuse.claimed = signature
+				fuse.paused = true
+				fuse.started = true
+				fuse.busyUntil = now + 4
+				invoke(fuse.claimRemote)
+				toast("[FUSE] Claiming skipped result...", true)
+				return
+			end
+		end
+	end
+
+	local function wrapGlobalNotify(holder)
+		local original = holder.RE_ServerNotify
+		if type(original) ~= "function" or fuse.globalHolders[holder] then return end
+		local wrapped = function(...)
+			onFuseNotify(...)
+			return original(...)
+		end
+		local ok = pcall(function() holder.RE_ServerNotify = wrapped end)
+		if ok then
+			fuse.globalHolders[holder] = true
+			table.insert(fuse.restores, function() holder.RE_ServerNotify = original end)
+		end
+	end
+	wrapGlobalNotify(env)
+	if _G ~= env then wrapGlobalNotify(_G) end
+
+	local function watchRemote(remote)
+		if not remote or fuse.remotes[remote] then return end
+		fuse.remotes[remote] = true
+		local ok, connection = pcall(function()
+			return remote.OnClientEvent:Connect(function(...) onFuseNotify(...) end)
+		end)
+		if ok and connection then table.insert(connections, connection) end
+	end
+
+	scanRemotes = function()
+		if not fuse.enabled then return end
+		local ok, descendants = pcall(function() return rs:GetDescendants() end)
+		if not ok then return end
+		for _, object in ipairs(descendants) do
+			if object:IsA("RemoteEvent") and object.Name:lower():find("servernotify", 1, true) then
+				watchRemote(object)
+			end
+		end
+	end
+
+	if TextChatService and TextChatService.MessageReceived then
+		connect(TextChatService.MessageReceived, function(message)
+			if not fuse.enabled then return end
+			local source = type(message) == "table" and message.TextSource or nil
+			if not source or source.UserId == 0 or (env.HISANNO_Role and env.HISANNO_Role(source.UserId)) then
+				onFuseNotify(message)
+			end
+		end)
+	end
+	connect(rs.DescendantAdded, function(object)
+		if not fuse.enabled then return end
+		if object:IsA("RemoteEvent") and object.Name:lower():find("servernotify", 1, true) then watchRemote(object) end
+	end)
+	env.HISANNO_FuseNotify = onFuseNotify
+
+	local function findTaco()
+		local function available(part)
+			return part and part.Parent and not taco.handled[part]
+		end
+		local root = workspace:FindFirstChild("Taco")
+		if root then
+			if root:IsA("BasePart") and available(root) then return root end
+			for _, part in ipairs(root:GetDescendants()) do
+				if part:IsA("BasePart") and available(part) then return part end
+			end
+		end
+		for _, object in ipairs(workspace:GetChildren()) do
+			if object:IsA("BasePart") and object.Name == "Taco" and available(object) then return object end
+		end
+		return nil
+	end
+
+	local function activateTaco(part)
+		local character = LP.Character
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if not root or not part.Parent then return end
+		root.CFrame = CFrame.new(part.Position.X, root.Position.Y, part.Position.Z)
+		if firetouchinterest then
+			task.spawn(function()
+				pcall(function() firetouchinterest(root, part, 0) end)
+				task.wait(0.05)
+				pcall(function() firetouchinterest(root, part, 1) end)
+			end)
+		end
+		local prompt = part:FindFirstChildWhichIsA("ProximityPrompt", true)
+		if not prompt then return end
+		task.spawn(function()
+			pcall(function() prompt:InputHoldBegin() end)
+			if taco.method == "Speed Up" then
+				local hold = tonumber(prompt.HoldDuration) or 0
+				task.wait(math.max(0.05, hold + 0.1))
+			else
+				task.wait(0.05)
+			end
+			pcall(function() prompt:InputHoldEnd() end)
+		end)
+	end
+
+	local function tacoStep()
+		if os.clock() < taco.busyUntil then return end
+		if not LP.Character or not LP.Character:FindFirstChild("HumanoidRootPart") then return end
+		local part = findTaco()
+		if not part then return end
+		-- Один частный объект обрабатывается один раз до перезапуска toggle.
+		taco.handled[part] = true
+		taco.busyUntil = os.clock() + (taco.method == "Speed Up" and 3 or 1.5)
+		activateTaco(part)
+	end
+
+	local function setTaco(on)
+		on = on == true
+		if taco.enabled == on then return end
+		taco.enabled = on
+		taco.generation = taco.generation + 1
+		taco.busyUntil = 0
+		if not on then return end
+		taco.handled = setmetatable({}, { __mode = "k" })
+		local generation = taco.generation
+		task.spawn(function()
+			while taco.enabled and generation == taco.generation do
+				task.wait(0.75)
+				if taco.enabled and generation == taco.generation then tacoStep() end
+			end
+		end)
+	end
+
+	Internal.fuseOn = setFuse
+	Internal.fuseMaxIncome = function(value) fuse.maxIncome = math.max(0, tonumber(value) or 30000000) end
+	Internal.fuseRarity = function(value) fuse.rarity = value end
+	Internal.tacoOn = setTaco
+	Internal.tacoMethod = function(value) taco.method = value == "Speed Up" and "Speed Up" or "Instant" end
+	Internal.autoStop = function()
+		setFuse(false)
+		setTaco(false)
+		for index = #fuse.restores, 1, -1 do
+			local restore = table.remove(fuse.restores, index)
+			pcall(restore)
+		end
+	end
+	if Flags.fuseOn == true then setFuse(true) end
+	if Flags.tacoOn == true then setTaco(true) end
+end
+setupAutoFeatures()
 
 -- Auto Code Sniper: функции из твоего HISANNO_Code_Sniper.lua ----------------
 -- Не перенесено намеренно: анти-кик, подмена переменных игры и внешний riddle solver.
@@ -6690,6 +7310,28 @@ do
 		table.insert(cleanups, function() if engine.state.enabled then engine.setEnabled(false) end end)
 	end
 
+	-- Auto Fuse Machine
+	local fuse = newSection(admin, "Auto Fuse Machine", "Автоматическое слияние", "plus")
+	addToggle(fuse, "fuseOn", "Fuse Machine", false)
+	Internal._addPopupChoice(fuse, "fuseMaxIncome", "Select Income", {
+		{ label = "1K", value = 1000 },
+		{ label = "100K", value = 100000 },
+		{ label = "1M", value = 1000000 },
+		{ label = "30M", value = 30000000 },
+		{ label = "100M", value = 100000000 },
+		{ label = "1B", value = 1000000000 },
+		{ label = "10B", value = 10000000000 },
+		{ label = "No limit", value = 0 },
+	}, 30000000, "single")
+	Internal._addPopupChoice(fuse, "fuseRarity", "Select Rarity", {
+		"Common", "Rare", "Epic", "Legendary", "Mythic", "Brainrot God", "Secret",
+	}, { Secret = true }, "multi")
+
+	-- Auto Collect Taco
+	local taco = newSection(admin, "Auto Collect Taco", "Автосбор тако", "bag")
+	addToggle(taco, "tacoOn", "Collect Taco", false)
+	addChoice(taco, "tacoMethod", "Select Method", { "Instant", "Speed Up" }, "Instant")
+
 end
 
 -- Sniper: Live Board ---------------------------------------------------------
@@ -8075,6 +8717,8 @@ end)
 
 function unload()
 	env.HISANNO_Close = nil
+	env.HISANNO_FuseNotify = nil
+	if Internal.autoStop then pcall(Internal.autoStop) end
 	for _, fn in ipairs(cleanups) do pcall(fn) end
 	env.HISANNO_SniperFound = nil
 	pcall(Internal.fpsBoost, false)
