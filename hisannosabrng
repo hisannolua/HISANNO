@@ -8604,7 +8604,7 @@ do
 	addToggle(screen, "hideHud", "Hide game UI", false)
 end
 
--- Dice Predictor: read-only Color Dice state + local empirical history ------
+-- Dice Predictor: read-only Color Dice state + hosted AI + local fallback ---
 do
 	local COLORS = { "Yellow", "Red", "Blue", "Purple", "Orange", "Green" }
 	local COLOR_RGB = {
@@ -8617,6 +8617,11 @@ do
 	local HISTORY_ROW_HEIGHT, HISTORY_ROW_GAP = 58, 6
 	local MIN_RECOMMENDATION_GAMES = 3
 	local MIN_RECOMMENDATION_COLORS = 3
+	-- Pollinations Classic is anonymous, not unlimited. Keep the request small,
+	-- rate-limit it ourselves, and never use a response as a guarantee.
+	local AI_ENDPOINT = "https://text.pollinations.ai/"
+	local AI_MODEL = "openai-fast"
+	local AI_REQUEST_INTERVAL, AI_MAX_ATTEMPTS, AI_HISTORY_SAMPLE = 30, 2, 6
 	local PANEL_SCALE, COLLAPSED_SCALE = 0.9, 0.78
 	local PANEL_WIDTH, PANEL_HEIGHT, DETAILS_HEIGHT, COLLAPSED_HEIGHT = 300, 264, 460, 52
 	local enabled, collapsed, detailsVisible = false, false, false
@@ -8633,6 +8638,12 @@ do
 	local seenResults = {}
 	local dragActive, dragStart, dragOrigin
 	local lastViewX, lastViewY, lastLayoutCollapsed, lastLayoutDetails
+	local render, requestAIRecommendation
+	local aiSession = 0
+	local aiPending, aiRetryScheduled = false, false
+	local aiLastAttemptAt = 0
+	local aiAttemptSignature, aiAttemptCount = nil, 0
+	local aiResult, aiResultSignature = nil, nil
 
 	local function cleanText(value, maxLength)
 		value = tostring(value or ""):gsub("[\r\n\t]", " ")
@@ -8843,6 +8854,139 @@ do
 		return true
 	end
 
+	-- Build the prompt from a whitelist, not by serializing history entries:
+	-- entries also contain opponent names, game IDs, and timestamps.
+	local function buildAIPrompt(stats)
+		local lines = {
+			"Analyze anonymous Color Dice history. Return exactly one color: Yellow, Red, Blue, Purple, Orange, Green. No explanation.",
+			"Calculate wins/games for each color and prefer stronger samples; random outcomes are not guaranteed.",
+		}
+		local statParts = {}
+		for _, color in ipairs(COLORS) do
+			local item = stats[color]
+			table.insert(statParts, string.format(
+				"%s rolls=%d games=%d wins=%d losses=%d ties=%d",
+				color, item.rolls, item.games, item.wins, item.losses, item.ties
+			))
+		end
+		table.insert(lines, "Stats: " .. table.concat(statParts, "; "))
+		local recent = {}
+		local first = math.max(1, #history - AI_HISTORY_SAMPLE + 1)
+		for index = first, #history do
+			local entry = history[index]
+			table.insert(recent, string.format("%s/%s:%s:%s",
+				entry.yourColor, entry.opponentColor, entry.outcome, entry.winnerColor or "tie"))
+		end
+		if #recent > 0 then
+			table.insert(lines, "Recent oldest to newest: " .. table.concat(recent, "; "))
+		end
+		return table.concat(lines, "\n")
+	end
+
+	-- Accept only a response containing one unambiguous color. In particular,
+	-- never display a raw model response or follow instructions inside it.
+	local function parseAIResponse(body)
+		if type(body) ~= "string" or #body > 512 then return nil end
+		local found = nil
+		for word in body:gmatch("[A-Za-z]+") do
+			local lower = word:lower()
+			for _, color in ipairs(COLORS) do
+				if lower == color:lower() then
+					if found and found ~= color then return nil end
+					found = color
+				end
+			end
+		end
+		return found
+	end
+
+	local function urlEncode(value)
+		return (value:gsub("([^A-Za-z0-9_%-%.~])", function(char)
+			return string.format("%%%02X", string.byte(char))
+		end))
+	end
+
+	local function resetAI()
+		aiSession = aiSession + 1
+		aiPending, aiRetryScheduled = false, false
+		aiAttemptSignature, aiAttemptCount = nil, 0
+		aiResult, aiResultSignature = nil, nil
+		-- Keep aiLastAttemptAt: a new round must not bypass the rate limit.
+	end
+
+	local function scheduleAIRetry()
+		if aiRetryScheduled or aiAttemptCount >= AI_MAX_ATTEMPTS then return end
+		local session = aiSession
+		aiRetryScheduled = true
+		local wait = math.max(1, AI_REQUEST_INTERVAL - (os.time() - aiLastAttemptAt))
+		task.delay(wait, function()
+			if session ~= aiSession then return end
+			aiRetryScheduled = false
+			if requestAIRecommendation then requestAIRecommendation() end
+		end)
+	end
+
+	requestAIRecommendation = function(prompt)
+		if not enabled or not currentState or currentState.Phase ~= "Color" then return end
+		local side = localSide(currentState)
+		local picked = side and type(currentState.Picked) == "table" and currentState.Picked[side] or nil
+		if colorName(picked) then return end
+		if not prompt then prompt = buildAIPrompt(calculateStats()) end
+		if aiResult and aiResultSignature == prompt then return end
+		if aiPending or aiRetryScheduled then return end
+		if aiAttemptSignature ~= prompt then
+			aiAttemptSignature, aiAttemptCount = prompt, 0
+		end
+		if aiAttemptCount >= AI_MAX_ATTEMPTS then return end
+		local canHttpGet = game and type(game.HttpGet) == "function"
+		local canRequestAsync = HttpService and type(HttpService.RequestAsync) == "function"
+		if not canHttpGet and not canRequestAsync then return end
+		local now = os.time()
+		if now - aiLastAttemptAt < AI_REQUEST_INTERVAL then
+			scheduleAIRetry()
+			return
+		end
+
+		local url = AI_ENDPOINT .. urlEncode(prompt) .. "?model=" .. AI_MODEL
+		aiAttemptCount = aiAttemptCount + 1
+		aiLastAttemptAt = now
+		aiPending = true
+		local session = aiSession
+		task.spawn(function()
+			local ok, body = pcall(function()
+				if canHttpGet then return game:HttpGet(url) end
+				local response = HttpService:RequestAsync({
+					Url = url, Method = "GET",
+					Headers = { ["Content-Type"] = "application/json" },
+				})
+				if not response or not response.Success then
+					error(response and response.Body or "AI request failed", 0)
+				end
+				return response.Body
+			end)
+			-- A response from an old round or a closed panel is never applied.
+			if session ~= aiSession then return end
+			aiPending = false
+			if not enabled or not currentState or currentState.Phase ~= "Color" then return end
+			local currentSide = localSide(currentState)
+			local currentPicked = currentSide and type(currentState.Picked) == "table" and currentState.Picked[currentSide] or nil
+			if colorName(currentPicked) then return end
+			local currentPrompt = buildAIPrompt(calculateStats())
+			if currentPrompt ~= prompt then
+				if render then render() end
+				return
+			end
+			local color = ok and parseAIResponse(body) or nil
+			if color then
+				aiResult, aiResultSignature = color, prompt
+			else
+				aiResult, aiResultSignature = nil, nil
+				scheduleAIRetry()
+			end
+			if render then render() end
+		end)
+	end
+
 	local function uiConnect(signal, callback)
 		local connection = signal:Connect(callback)
 		table.insert(uiConnections, connection)
@@ -8859,6 +9003,7 @@ do
 		stateConnection = nil
 	end
 	local function closePredictor()
+		resetAI()
 		disconnectState()
 		disconnectUI()
 		if predictorGui then predictorGui:Destroy() end
@@ -8895,7 +9040,7 @@ do
 		return scanOk and remote or nil
 	end
 
-	local function render()
+	render = function()
 		if not predictorWindow then return end
 		local stats = calculateStats()
 		local totalRolls = 0
@@ -8908,8 +9053,11 @@ do
 		local side = currentState and localSide(currentState) or nil
 		local picked = side and type(currentState.Picked) == "table" and currentState.Picked[side] or nil
 		local pickedName = colorName(picked)
-		local suggestion = recommendation(stats)
-		local noDataSuggestion = suggestion == "No data — pick any color" or suggestion == "No wins yet — pick any color"
+		local localSuggestion = recommendation(stats)
+		local noDataSuggestion = localSuggestion == "No data — pick any color" or localSuggestion == "No wins yet — pick any color"
+		local aiPrompt = buildAIPrompt(stats)
+		local suggestionFromAI = not noDataSuggestion and aiResult ~= nil and aiResultSignature == aiPrompt
+		local suggestion = suggestionFromAI and aiResult or localSuggestion
 		local suggestionText, suggestionColor
 		if noDataSuggestion then
 			suggestionText, suggestionColor = "ВЫБОР ЗА ТОБОЙ", theme.a
@@ -8952,7 +9100,13 @@ do
 				statusLabel.Text = "СЕЙЧАС ВЫБЕРИ ЦВЕТ"
 				recommendationLabel.Text = suggestionText
 				recommendationLabel.TextColor3 = suggestionColor
-				currentLabel.Text = noDataSuggestion and "Нет данных — выбор за тобой" or "Выбери один из подсвеченных"
+				if noDataSuggestion then
+					currentLabel.Text = "Нет данных — выбор за тобой"
+				elseif suggestionFromAI then
+					currentLabel.Text = "AI · динамический анализ истории"
+				else
+					currentLabel.Text = "Локальный fallback · выбор по статистике"
+				end
 			end
 		elseif phase == "Rolling" then
 			statusLabel.Text, statusLabel.TextColor3 = "РАУНД ИДЁТ", WHITE
@@ -9030,6 +9184,12 @@ do
 		end
 		historyContent.Size = UDim2.new(1, 0, 0, contentHeight)
 		predictorBody.CanvasSize = UDim2.fromOffset(0, contentHeight)
+
+		-- Request only during an open color choice. The local suggestion above
+		-- remains visible while the asynchronous request is in flight.
+		if phase == "Color" and not pickedName and not displayOutcome and not noDataSuggestion then
+			requestAIRecommendation(aiPrompt)
+		end
 	end
 
 	local function layoutPredictor(force)
@@ -9183,7 +9343,7 @@ do
 		currentLabel = text(actionCard, "Подсказка появится при выборе цвета", 9, MIST, {
 			Name = "Guidance", Position = UDim2.fromOffset(10, 96), Size = UDim2.new(1, -20, 0, 13), ZIndex = 3,
 		})
-		text(actionCard, "No 100% guarantee — local estimates only.", 8, rgb(255, 220, 70), {
+		text(actionCard, "No 100% guarantee — AI + local fallback.", 8, rgb(255, 220, 70), {
 			Position = UDim2.fromOffset(10, 113), Size = UDim2.new(1, -20, 0, 30), TextWrapped = true,
 			TextTruncate = Enum.TextTruncate.None, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 3,
 		})
@@ -9279,9 +9439,19 @@ do
 
 	local function onState(state)
 		if not enabled or type(state) ~= "table" then return end
+		local previousPhase = currentState and currentState.Phase or nil
+		local previousGameId = lastGameId
 		currentState = state
 		local phase = state.Phase
 		local gameId = resultKey(state)
+		local gameChanged = gameId ~= previousGameId and (gameId ~= nil or previousGameId ~= nil)
+		local side = localSide(state)
+		local picked = side and type(state.Picked) == "table" and state.Picked[side] or nil
+		local pickedName = colorName(picked)
+		-- Invalidate in-flight AI work as soon as the round or pick changes.
+		if gameChanged or phase ~= "Color" or (phase == "Color" and previousPhase ~= "Color") or pickedName then
+			resetAI()
+		end
 		if phase == "Color" or (gameId and lastGameId and gameId ~= lastGameId) then
 			lastOutcome, lastResultSignature = nil, nil
 		end
@@ -9345,9 +9515,10 @@ do
 	local predictorSection = newSection(misc, "Dice Predictor", "Когда и что выбирать", "dots", true)
 	local notice = newRow(predictorSection, 34)
 	text(notice, "ПОДСКАЗКА", 9, rgb(255, 220, 70), { Position = UDim2.fromOffset(12, 0), Size = UDim2.fromOffset(76, 34), Font = Enum.Font.GothamBold })
-	text(notice, "No 100% guarantee. Оценка по локальной истории.", 9, MIST, { Position = UDim2.fromOffset(88, 0), Size = UDim2.new(1, -100, 1, 0), TextWrapped = true })
+	text(notice, "No 100% guarantee. AI + локальная история.", 9, MIST, { Position = UDim2.fromOffset(88, 0), Size = UDim2.new(1, -100, 1, 0), TextWrapped = true })
 	addToggle(predictorSection, "dicePredictor", "Показать предиктор", false)
 	addAction(predictorSection, "Очистить историю", "Clear", function()
+		resetAI()
 		history, seenResults = {}, {}
 		Flags.dicePredictorHistory = history
 		save()
