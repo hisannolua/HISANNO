@@ -8617,7 +8617,8 @@ do
 	local HISTORY_ROW_HEIGHT, HISTORY_ROW_GAP = 58, 6
 	local MIN_RECOMMENDATION_GAMES = 3
 	local MIN_RECOMMENDATION_COLORS = 3
-	local PANEL_WIDTH, PANEL_HEIGHT, DETAILS_HEIGHT, COLLAPSED_HEIGHT = 300, 264, 500, 52
+	local PANEL_SCALE, COLLAPSED_SCALE = 0.9, 0.78
+	local PANEL_WIDTH, PANEL_HEIGHT, DETAILS_HEIGHT, COLLAPSED_HEIGHT = 300, 264, 460, 52
 	local enabled, collapsed, detailsVisible = false, false, false
 	local predictorGui, predictorWindow, predictorBody, predictorScale, historyContent
 	local actionCard, detailsButton, detailsLabel, detailsBorder
@@ -8901,6 +8902,9 @@ do
 		for _, name in ipairs(COLORS) do totalRolls = totalRolls + stats[name].rolls end
 		local phase = currentState and currentState.Phase or nil
 		if phase == "Color" then lastOutcome, lastResultSignature = nil, nil end
+		local liveOutcome = nil
+		if currentState and phase ~= "Color" then liveOutcome = resultOutcome(currentState) end
+		local displayOutcome = liveOutcome or lastOutcome
 		local side = currentState and localSide(currentState) or nil
 		local picked = side and type(currentState.Picked) == "table" and currentState.Picked[side] or nil
 		local pickedName = colorName(picked)
@@ -8925,9 +8929,9 @@ do
 
 		-- A completed result takes priority over the phase label. The server
 		-- can send Result with Rolling, Finished, or no phase at all.
-		if lastOutcome then
-			local won = lastOutcome == "win"
-			local lost = lastOutcome == "loss"
+		if displayOutcome then
+			local won = displayOutcome == "win"
+			local lost = displayOutcome == "loss"
 			local resultColor = won and rgb(110, 255, 90) or lost and rgb(255, 100, 100) or rgb(255, 220, 70)
 			statusLabel.Text, statusLabel.TextColor3 = "РАУНД ЗАВЕРШЁН", resultColor
 			recommendationLabel.Text = won and "YOU WON" or lost and "YOU LOST" or "НИЧЬЯ"
@@ -8943,7 +8947,7 @@ do
 				statusLabel.Text = "ПИК ВЫБРАН"
 				recommendationLabel.Text = pickedName:upper()
 				recommendationLabel.TextColor3 = COLOR_RGB[pickedName] or WHITE
-				currentLabel.Text = "Жди начала раунда"
+				currentLabel.Text = "Пик принят"
 			else
 				statusLabel.Text = "СЕЙЧАС ВЫБЕРИ ЦВЕТ"
 				recommendationLabel.Text = suggestionText
@@ -8952,14 +8956,14 @@ do
 			end
 		elseif phase == "Rolling" then
 			statusLabel.Text, statusLabel.TextColor3 = "РАУНД ИДЁТ", WHITE
-			recommendationLabel.Text, recommendationLabel.TextColor3 = "ПОДОЖДИ", WHITE
+			recommendationLabel.Text, recommendationLabel.TextColor3 = "—", MIST
 			recommendationLabel.TextSize = 16
-			currentLabel.Text = pickedName and ("Твой пик: " .. pickedName) or "Жди следующего выбора"
+			currentLabel.Text = pickedName and ("Твой пик: " .. pickedName) or "Раунд в процессе"
 		else
-			statusLabel.Text, statusLabel.TextColor3 = "ОЖИДАНИЕ ИГРЫ", MIST
-			recommendationLabel.Text, recommendationLabel.TextColor3 = "ЖДИ НАЧАЛА РАУНДА", MIST
+			statusLabel.Text, statusLabel.TextColor3 = "ГОТОВ К РАБОТЕ", MIST
+			recommendationLabel.Text, recommendationLabel.TextColor3 = "—", MIST
 			recommendationLabel.TextSize = 16
-			currentLabel.Text = "Подсказка появится при выборе цвета"
+			currentLabel.Text = "Подключись к Color Dice"
 		end
 
 		for _, color in ipairs(COLORS) do
@@ -9037,7 +9041,8 @@ do
 		if not force and view.X == lastViewX and view.Y == lastViewY
 			and collapsed == lastLayoutCollapsed and detailsVisible == lastLayoutDetails then return end
 		lastViewX, lastViewY, lastLayoutCollapsed, lastLayoutDetails = view.X, view.Y, collapsed, detailsVisible
-		local scale = math.min(1, (view.X - 24) / PANEL_WIDTH, (view.Y - 24) / height)
+		local baseScale = collapsed and COLLAPSED_SCALE or PANEL_SCALE
+		local scale = math.min(baseScale, (view.X - 24) / PANEL_WIDTH, (view.Y - 24) / height)
 		scale = math.max(0.35, scale)
 		predictorScale.Scale = scale
 		predictorWindow.Size = UDim2.fromOffset(PANEL_WIDTH, height)
@@ -9116,6 +9121,16 @@ do
 		end
 		collapseLabel = headerButton("−", 236, function()
 			collapsed = not collapsed
+			if collapsed then
+				-- Expanding always returns to the compact card, not an
+				-- unexpected Details panel left over from the previous state.
+				detailsVisible = false
+				if detailsLabel then detailsLabel.Text = "ДЕТАЛИ И ИСТОРИЯ  >" end
+				if detailsBorder then
+					detailsBorder.Color = WHITE
+					detailsBorder.Transparency = 0.68
+				end
+			end
 			collapseLabel.Text = collapsed and "+" or "−"
 			layoutPredictor(true)
 		end)
@@ -9140,10 +9155,10 @@ do
 		gradient(stroke(actionCard, WHITE, 1), {
 			Rotation = 90, Transparency = NumberSequence.new(0.68, 0.95),
 		})
-		statusLabel = text(actionCard, "ОЖИДАНИЕ ИГРЫ", 10, MIST, {
+		statusLabel = text(actionCard, "ГОТОВ К РАБОТЕ", 10, MIST, {
 			Name = "Status", Position = UDim2.fromOffset(10, 8), Size = UDim2.new(1, -20, 0, 13), Font = Enum.Font.GothamBold, ZIndex = 3,
 		})
-		recommendationLabel = text(actionCard, "ЖДИ НАЧАЛА РАУНДА", 16, WHITE, {
+		recommendationLabel = text(actionCard, "—", 16, WHITE, {
 			Name = "Recommendation", Position = UDim2.fromOffset(10, 25), Size = UDim2.new(1, -20, 0, 32),
 			Font = Enum.Font.GothamBlack, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 3,
 		})
