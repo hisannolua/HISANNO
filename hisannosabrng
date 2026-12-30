@@ -396,7 +396,7 @@ if old then old:Destroy() end
 -- A previous script run can leave its predictor behind even when the main
 -- menu was closed. Keep exactly one predictor GUI so its recommendation is
 -- not rendered by several stale windows.
-for _, object in ipairs(root:GetChildren()) do
+for _, object in ipairs(root:GetDescendants()) do
 	if object:IsA("ScreenGui") and object.Name == "HISANNO_DicePredictor" then
 		object:Destroy()
 	end
@@ -733,6 +733,7 @@ local function pillButton(parent, caption, props) -- кнопка с гради�
 	local holder = frame(parent, 9, { BackgroundColor3 = OFF })
 	for key, value in pairs(props) do holder[key] = value end
 	local fill = gradient(holder, {})
+	local buttonBorder = stroke(holder, WHITE, 1, 0.72)
 	local label = text(holder, caption, 11, WHITE, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold, ZIndex = 2 })
 	local press = hit(holder, { Name = caption, ZIndex = 3 })
 	ripple(press)
@@ -740,6 +741,8 @@ local function pillButton(parent, caption, props) -- кнопка с гради�
 		holder.BackgroundColor3 = on and WHITE or OFF
 		fill.Color = on and accent() or ColorSequence.new(WHITE)
 		label.TextColor3 = on and theme.on or WHITE
+		buttonBorder.Color = on and theme.a or WHITE
+		buttonBorder.Transparency = on and 0.35 or 0.72
 	end
 	return press, style, label
 end
@@ -8610,17 +8613,21 @@ do
 	}
 	local COLOR_SET = {}
 	for _, name in ipairs(COLORS) do COLOR_SET[name] = true end
-	local MAX_HISTORY, VISIBLE_HISTORY = 40, 5
-	local PANEL_WIDTH, PANEL_HEIGHT, DETAILS_HEIGHT, COLLAPSED_HEIGHT = 300, 264, 450, 52
+	local MAX_HISTORY, VISIBLE_HISTORY = 40, 4
+	local HISTORY_ROW_HEIGHT, HISTORY_ROW_GAP = 58, 6
+	local MIN_RECOMMENDATION_GAMES = 3
+	local MIN_RECOMMENDATION_COLORS = 3
+	local PANEL_WIDTH, PANEL_HEIGHT, DETAILS_HEIGHT, COLLAPSED_HEIGHT = 300, 264, 500, 52
 	local enabled, collapsed, detailsVisible = false, false, false
 	local predictorGui, predictorWindow, predictorBody, predictorScale, historyContent
-	local actionCard, detailsButton, detailsLabel
+	local actionCard, detailsButton, detailsLabel, detailsBorder
 	local statusLabel, recommendationLabel, currentLabel, collapseLabel
 	local colorLabels, colorIcons, historyRows = {}, {}, {}
 	local staticContentHeight = 0
 	local uiConnections = {}
 	local stateConnection, retryGeneration = nil, 0
 	local currentState = nil
+	local lastOutcome, lastResultSignature, lastGameId = nil, nil, nil
 	local history = {}
 	local seenResults = {}
 	local dragActive, dragStart, dragOrigin
@@ -8661,7 +8668,7 @@ do
 						if round then rounds[#rounds + 1] = round end
 					end
 				end
-				if yourColor and opponentColor and #rounds > 0 then
+				if yourColor and opponentColor then
 					local outcome = raw.outcome == "win" and "win" or raw.outcome == "loss" and "loss" or "tie"
 					result[#result + 1] = {
 						id = cleanText(raw.id, 64), yourColor = yourColor, opponentColor = opponentColor,
@@ -8685,18 +8692,27 @@ do
 		for _, name in ipairs(COLORS) do
 			result[name] = { rolls = 0, games = 0, wins = 0, losses = 0, ties = 0 }
 		end
+		local function addGame(color, outcome)
+			local item = result[color]
+			if not item then return end
+			item.games = item.games + 1
+			if outcome == "win" then item.wins = item.wins + 1
+			elseif outcome == "loss" then item.losses = item.losses + 1
+			else item.ties = item.ties + 1 end
+		end
 		for _, entry in ipairs(history) do
 			for _, round in ipairs(entry.rounds) do
 				for _, name in ipairs(round) do
 					if result[name] then result[name].rolls = result[name].rolls + 1 end
 				end
 			end
-			local item = result[entry.yourColor]
-			if item then
-				item.games = item.games + 1
-				if entry.outcome == "win" then item.wins = item.wins + 1
-				elseif entry.outcome == "loss" then item.losses = item.losses + 1
-				else item.ties = item.ties + 1 end
+			-- Count both players. Otherwise a color is invisible just because
+			-- the local player never picked it, leaving one color to dominate.
+			addGame(entry.yourColor, entry.outcome)
+			if entry.opponentColor ~= entry.yourColor then
+				local opponentOutcome = entry.outcome == "win" and "loss"
+					or entry.outcome == "loss" and "win" or "tie"
+				addGame(entry.opponentColor, opponentOutcome)
 			end
 		end
 		return result
@@ -8709,37 +8725,98 @@ do
 		return value and (value .. "%") or "—"
 	end
 	local function recommendation(stats)
-		local bestRate, bestWins, candidates = -1, 0, {}
+		local bestScore, bestWins, candidates = -1, 0, {}
+		local eligible = 0
 		for _, name in ipairs(COLORS) do
 			local item = stats[name]
-			if item.games > 0 then
-				local rate = item.wins / item.games
-				if rate > bestRate then
-					bestRate, bestWins, candidates = rate, item.wins, { name }
-				elseif rate == bestRate then
-					candidates[#candidates + 1] = name
+			if item.games >= MIN_RECOMMENDATION_GAMES then
+				eligible = eligible + 1
+				-- Bayesian smoothing prevents one lucky game (for example
+				-- Orange 1/1) from becoming a permanent 100% recommendation.
+				local score = (item.wins + 1) / (item.games + 2)
+				if score > bestScore + 0.0001 then
+					bestScore, bestWins, candidates = score, item.wins, { name }
+				elseif math.abs(score - bestScore) <= 0.0001 then
+					if item.wins > bestWins then
+						bestWins, candidates = item.wins, { name }
+					elseif item.wins == bestWins then
+						candidates[#candidates + 1] = name
+					end
 				end
 			end
 		end
-		if #candidates == 0 then return "No data — pick any color" end
+		-- A single color (or a two-color sample) is not enough evidence.
+		if eligible < MIN_RECOMMENDATION_COLORS or #candidates == 0 then return "No data — pick any color" end
 		if bestWins == 0 then return "No wins yet — pick any color" end
 		return table.concat(candidates, ", ")
 	end
 
 	local function localSide(state)
-		if type(state.A) == "table" and state.A.UserId == LP.UserId then return "A" end
-		if type(state.B) == "table" and state.B.UserId == LP.UserId then return "B" end
+		if type(state.A) == "table" and (state.A.UserId == LP.UserId or state.A.Id == LP.UserId) then return "A" end
+		if type(state.B) == "table" and (state.B.UserId == LP.UserId or state.B.Id == LP.UserId) then return "B" end
 		return nil
+	end
+	local function resultOutcome(state)
+		local result = state.Result
+		local side = localSide(state)
+		if type(result) ~= "table" or not side then return nil end
+		local otherSide = side == "A" and "B" or "A"
+		local winner = result.Winner
+		local winnerName = type(winner) == "string" and winner:lower() or nil
+		if winnerName == "a" then return side == "A" and "win" or "loss" end
+		if winnerName == "b" then return side == "B" and "win" or "loss" end
+		if winnerName == "tie" or winnerName == "draw" then
+			return "tie"
+		end
+		local winnerId = type(winner) == "number" and winner
+			or type(winner) == "table" and (winner.UserId or winner.Id) or nil
+		if winnerId ~= nil then
+			if type(state.A) == "table" and (state.A.UserId == winnerId or state.A.Id == winnerId) then
+				return side == "A" and "win" or "loss"
+			end
+			if type(state.B) == "table" and (state.B.UserId == winnerId or state.B.Id == winnerId) then
+				return side == "B" and "win" or "loss"
+			end
+		end
+		local winnerColor = colorName(winner)
+		if winnerColor then
+			local yourColor = colorName(result["Color" .. side])
+			local opponentColor = colorName(result["Color" .. otherSide])
+			if yourColor == winnerColor and opponentColor ~= winnerColor then return "win" end
+			if opponentColor == winnerColor and yourColor ~= winnerColor then return "loss" end
+			if yourColor == winnerColor and opponentColor == winnerColor then return "tie" end
+		end
+		return nil
+	end
+	local function resultKey(state)
+		local result = state.Result
+		local id = state.Id
+		if id == nil and type(result) == "table" then id = result.Id end
+		if id == nil then id = state.GameId end
+		return id ~= nil and tostring(id) or nil
+	end
+	local function resultSignature(state, outcome)
+		local key = resultKey(state)
+		if key then return key .. "|" .. outcome end
+		local result = state.Result
+		local side = localSide(state)
+		local otherSide = side == "A" and "B" or "A"
+		local yourColor = side and colorName(result["Color" .. side]) or "unknown"
+		local opponentColor = side and colorName(result["Color" .. otherSide]) or "unknown"
+		local rounds = type(result.Rounds) == "table" and #result.Rounds or 0
+		return table.concat({ outcome, yourColor, opponentColor, tostring(rounds) }, "|")
 	end
 	local function recordResult(state)
 		local result = state.Result
 		local side = localSide(state)
-		if type(result) ~= "table" or not side or state.Id == nil then return false end
-		local key = tostring(state.Id)
+		local key = resultKey(state)
+		local outcome = resultOutcome(state)
+		if type(result) ~= "table" or not side or not key or not outcome then return false end
 		if seenResults[key] then return false end
 		local yourColor = colorName(result["Color" .. side])
 		local otherSide = side == "A" and "B" or "A"
 		local opponentColor = colorName(result["Color" .. otherSide])
+		if not yourColor or not opponentColor then return false end
 		local rounds = {}
 		if type(result.Rounds) == "table" then
 			for index = 1, math.min(#result.Rounds, 20) do
@@ -8747,14 +8824,14 @@ do
 				if round then rounds[#rounds + 1] = round end
 			end
 		end
-		if not yourColor or not opponentColor or #rounds == 0 then return false end
-		local winnerSide = result.Winner == "A" and "A" or result.Winner == "B" and "B" or nil
-		local outcome = winnerSide == side and "win" or winnerSide == otherSide and "loss" or "tie"
+		local winnerName = type(result.Winner) == "string" and result.Winner:lower() or nil
+		local winnerSide = winnerName == "a" and "A" or winnerName == "b" and "B" or nil
+		local winnerColor = winnerSide and colorName(result["Color" .. winnerSide]) or colorName(result.Winner)
 		local opponent = type(state[otherSide]) == "table" and state[otherSide] or {}
 		local entry = {
 			id = key, yourColor = yourColor, opponentColor = opponentColor,
-			winnerColor = winnerSide and colorName(result["Color" .. winnerSide]) or nil,
-			outcome = outcome, opponentName = cleanText(opponent.Name or opponent.DisplayName, 24),
+			winnerColor = winnerColor, outcome = outcome,
+			opponentName = cleanText(opponent.Name or opponent.DisplayName, 24),
 			rounds = rounds, at = os.time(),
 		}
 		history[#history + 1] = entry
@@ -8785,10 +8862,11 @@ do
 		disconnectUI()
 		if predictorGui then predictorGui:Destroy() end
 		predictorGui, predictorWindow, predictorBody, predictorScale, historyContent = nil, nil, nil, nil, nil
-		actionCard, detailsButton, detailsLabel = nil, nil, nil
+		actionCard, detailsButton, detailsLabel, detailsBorder = nil, nil, nil, nil
 		statusLabel, recommendationLabel, currentLabel, collapseLabel = nil, nil, nil, nil
 		colorLabels, colorIcons, historyRows = {}, {}, {}
 		currentState = nil
+		lastOutcome, lastResultSignature, lastGameId = nil, nil, nil
 		detailsVisible = false
 		staticContentHeight = 0
 		lastViewX, lastViewY, lastLayoutCollapsed, lastLayoutDetails = nil, nil, nil, nil
@@ -8822,6 +8900,7 @@ do
 		local totalRolls = 0
 		for _, name in ipairs(COLORS) do totalRolls = totalRolls + stats[name].rolls end
 		local phase = currentState and currentState.Phase or nil
+		if phase == "Color" then lastOutcome, lastResultSignature = nil, nil end
 		local side = currentState and localSide(currentState) or nil
 		local picked = side and type(currentState.Picked) == "table" and currentState.Picked[side] or nil
 		local pickedName = colorName(picked)
@@ -8844,8 +8923,20 @@ do
 			end
 		end
 
+		-- A completed result takes priority over the phase label. The server
+		-- can send Result with Rolling, Finished, or no phase at all.
+		if lastOutcome then
+			local won = lastOutcome == "win"
+			local lost = lastOutcome == "loss"
+			local resultColor = won and rgb(110, 255, 90) or lost and rgb(255, 100, 100) or rgb(255, 220, 70)
+			statusLabel.Text, statusLabel.TextColor3 = "РАУНД ЗАВЕРШЁН", resultColor
+			recommendationLabel.Text = won and "YOU WON" or lost and "YOU LOST" or "НИЧЬЯ"
+			recommendationLabel.TextColor3 = resultColor
+			recommendationLabel.TextSize = 22
+			local recordedKey = currentState and resultKey(currentState) or nil
+			currentLabel.Text = recordedKey and seenResults[recordedKey] and "Результат сохранён в истории" or "Результат показан"
 		-- The main card answers only two questions: when to act and which color.
-		if phase == "Color" then
+		elseif phase == "Color" then
 			statusLabel.TextColor3 = theme.a
 			recommendationLabel.TextSize = 20
 			if pickedName then
@@ -8891,7 +8982,7 @@ do
 		for _, name in ipairs(COLORS) do
 			local item = stats[name]
 			colorLabels[name].roll.Text = "Выпало: " .. percentText(percent(item.rolls, totalRolls)) .. "  (" .. item.rolls .. ")"
-			colorLabels[name].win.Text = "Победы: " .. percentText(percent(item.wins, item.games)) .. "  (" .. item.wins .. "/" .. item.games .. ")"
+			colorLabels[name].win.Text = "Винрейт: " .. percentText(percent(item.wins, item.games)) .. "  (" .. item.wins .. "/" .. item.games .. ")"
 		end
 		local visible = 0
 		for rowIndex = 1, VISIBLE_HISTORY do
@@ -8900,26 +8991,39 @@ do
 			if entry then
 				visible = visible + 1
 				row.object.Visible = true
-				local outcome = entry.outcome == "win" and "ВЫИГРАЛ" or entry.outcome == "loss" and "ПРОИГРАЛ" or "НИЧЬЯ"
+				local won, lost = entry.outcome == "win", entry.outcome == "loss"
+				local outcomeColor = won and rgb(110, 255, 90) or lost and rgb(255, 100, 100) or rgb(255, 220, 70)
+				local outcome = won and "YOU WON" or lost and "YOU LOST" or "НИЧЬЯ"
+				row.object.BackgroundColor3 = rgb(24, 24, 34)
+				row.object.BackgroundTransparency = 0.08
+				row.accent.BackgroundColor3 = outcomeColor
+				row.border.Color = outcomeColor
+				row.border.Transparency = 0.55
 				row.title.Text = outcome .. "  ·  " .. entry.yourColor .. " vs " .. entry.opponentColor
-				row.title.TextColor3 = entry.outcome == "win" and rgb(110, 255, 90) or entry.outcome == "loss" and rgb(255, 100, 100) or rgb(255, 220, 70)
-				row.detail.Text = "Победитель: " .. (entry.winnerColor or "неизвестен") .. "  ·  " .. #entry.rounds .. " раунд(ов)"
-				local dice = {}
-				for _, round in ipairs(entry.rounds) do dice[#dice + 1] = table.concat(round, " ") end
-				row.rounds.Text = "Раунды: " .. table.concat(dice, " | ")
+				row.title.TextColor3 = outcomeColor
+				local opponentName = entry.opponentName ~= "" and entry.opponentName or "Соперник"
+				row.detail.Text = "Соперник: " .. opponentName .. "  ·  " .. #entry.rounds .. " раунд(ов)"
+				row.rounds.Text = "Победитель: " .. (entry.winnerColor or "ничья")
 			elseif rowIndex == 1 then
 				visible = 1
 				row.object.Visible = true
-				row.title.Text = "Пока нет результатов"
-				row.title.TextColor3 = MIST
-				row.detail.Text = "Играй Color Dice, чтобы видеть историю."
-				row.rounds.Text = "Проценты — только по локальной истории."
+				row.object.BackgroundColor3 = rgb(24, 24, 34)
+				row.object.BackgroundTransparency = 0.08
+				row.accent.BackgroundColor3 = MIST
+				row.border.Color = WHITE
+				row.border.Transparency = 0.75
+				row.title.Text = "История пока пуста"
+				row.title.TextColor3 = WHITE
+				row.detail.Text = "Заверши раунд Color Dice."
+				row.rounds.Text = "Результат появится здесь сразу."
 			else
 				row.object.Visible = false
 			end
 		end
 		local contentHeight = staticContentHeight
-		if visible > 0 then contentHeight = contentHeight + 5 + visible * 42 + (visible - 1) * 5 end
+		if visible > 0 then
+			contentHeight = contentHeight + HISTORY_ROW_GAP + visible * HISTORY_ROW_HEIGHT + (visible - 1) * HISTORY_ROW_GAP
+		end
 		historyContent.Size = UDim2.new(1, 0, 0, contentHeight)
 		predictorBody.CanvasSize = UDim2.fromOffset(0, contentHeight)
 	end
@@ -8952,7 +9056,7 @@ do
 	local function ensureWindow()
 		if predictorWindow then return end
 		-- Also cover a GUI left by an interrupted earlier run.
-		for _, object in ipairs(root:GetChildren()) do
+		for _, object in ipairs(root:GetDescendants()) do
 			if object:IsA("ScreenGui") and object.Name == "HISANNO_DicePredictor" then
 				object:Destroy()
 			end
@@ -8980,11 +9084,34 @@ do
 			Font = Enum.Font.GothamBlack, TextTruncate = Enum.TextTruncate.None, ZIndex = 3,
 		})
 		local dragArea = hit(header, { Size = UDim2.new(1, -82, 0, 48), ZIndex = 1 })
-		local function headerButton(caption, x, callback)
-			local button = hit(header, { Position = UDim2.fromOffset(x, 12), Size = UDim2.fromOffset(24, 24), BackgroundColor3 = OFF, BackgroundTransparency = 0.15, ZIndex = 4 })
-			corner(7).Parent = button
-			local label = text(button, caption, 12, WHITE, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold, ZIndex = 5 })
+		local function predictorButton(parent, caption, props, callback)
+			local options = props or {}
+			local button = hit(parent, options)
+			button.BackgroundColor3 = options.BackgroundColor3 or rgb(30, 30, 42)
+			button.BackgroundTransparency = options.BackgroundTransparency or 0.12
+			corner(8).Parent = button
+			gradient(button, { Rotation = 90, Color = ColorSequence.new(rgb(48, 48, 64), rgb(18, 18, 28)) })
+			local border = stroke(button, WHITE, 1, 0.68)
+			local label = text(button, caption, 10, WHITE, {
+				Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center,
+				TextYAlignment = Enum.TextYAlignment.Center, Font = Enum.Font.GothamBold,
+				TextTruncate = Enum.TextTruncate.None, ZIndex = 4,
+			})
 			uiConnect(button.Activated, callback)
+			local function hover(on)
+				border.Transparency = on and 0.25 or 0.68
+				label.TextColor3 = on and theme.a or WHITE
+			end
+			if button.MouseEnter then uiConnect(button.MouseEnter, function() hover(true) end) end
+			if button.MouseLeave then uiConnect(button.MouseLeave, function() hover(false) end) end
+			return button, label, border
+		end
+		local function headerButton(caption, x, callback)
+			local _, label = predictorButton(header, caption, {
+				Name = caption == "X" and "CloseButton" or "CollapseButton",
+				Position = UDim2.fromOffset(x, 12), Size = UDim2.fromOffset(24, 24),
+				BackgroundColor3 = OFF, BackgroundTransparency = 0.15, ZIndex = 4,
+			}, callback)
 			return label
 		end
 		collapseLabel = headerButton("−", 236, function()
@@ -9021,19 +9148,20 @@ do
 			Font = Enum.Font.GothamBlack, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 3,
 		})
 		local iconRow = frame(actionCard, nil, {
-			Position = UDim2.fromOffset(10, 61), Size = UDim2.new(1, -20, 0, 30), BackgroundTransparency = 1, ZIndex = 3,
+			Position = UDim2.fromOffset(10, 60), Size = UDim2.new(1, -20, 0, 32), BackgroundTransparency = 1, ZIndex = 3,
 		})
-		list(iconRow, 10, true)
+		list(iconRow, 8, true)
 		for index, color in ipairs(COLORS) do
 			local foreground = (color == "Yellow" or color == "Orange" or color == "Green") and INK or WHITE
-			local holder = frame(iconRow, 0, {
-				Name = "ColorIcon_" .. color, LayoutOrder = index, Size = UDim2.fromOffset(30, 30),
+			local holder = frame(iconRow, 9, {
+				Name = "ColorIcon_" .. color, LayoutOrder = index, Size = UDim2.fromOffset(32, 32),
 				BackgroundColor3 = COLOR_RGB[color], BackgroundTransparency = 0.62, ZIndex = 3,
 			})
+			gradient(holder, { Rotation = 45, Color = ColorSequence.new(COLOR_RGB[color], rgb(30, 30, 42)) })
 			local ring = stroke(holder, WHITE, 1, 0.75)
 			local label = text(holder, color:sub(1, 1), 10, foreground, {
 				Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center,
-				Font = Enum.Font.GothamBlack, ZIndex = 4,
+				TextYAlignment = Enum.TextYAlignment.Center, Font = Enum.Font.GothamBlack, ZIndex = 4,
 			})
 			colorIcons[color] = { object = holder, ring = ring, label = label, foreground = foreground }
 		end
@@ -9045,19 +9173,17 @@ do
 			TextTruncate = Enum.TextTruncate.None, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 3,
 		})
 
-		detailsButton = hit(predictorWindow, {
+		detailsButton, detailsLabel, detailsBorder = predictorButton(predictorWindow, "ДЕТАЛИ И ИСТОРИЯ  >", {
 			Name = "DetailsButton", Position = UDim2.fromOffset(10, 224), Size = UDim2.new(1, -20, 0, 30),
 			BackgroundColor3 = OFF, BackgroundTransparency = 0.15, ZIndex = 3,
-		})
-		corner(7).Parent = detailsButton
-		detailsLabel = text(detailsButton, "Детали: проценты и история  >", 9, WHITE, {
-			Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold, ZIndex = 4,
-		})
-		uiConnect(detailsButton.Activated, function()
+		}, function()
 			detailsVisible = not detailsVisible
-			detailsLabel.Text = detailsVisible and "Скрыть детали  ^" or "Детали: проценты и история  >"
+			detailsLabel.Text = detailsVisible and "СКРЫТЬ ДЕТАЛИ  ^" or "ДЕТАЛИ И ИСТОРИЯ  >"
+			detailsBorder.Color = detailsVisible and theme.a or WHITE
+			detailsBorder.Transparency = detailsVisible and 0.25 or 0.68
 			layoutPredictor(true)
 		end)
+		detailsLabel.TextSize = 9
 
 		predictorBody = new("ScrollingFrame", {
 			Position = UDim2.fromOffset(10, 262), Size = UDim2.new(1, -20, 0, 0),
@@ -9066,41 +9192,49 @@ do
 			CanvasSize = UDim2.new(), Parent = predictorWindow,
 		})
 		historyContent = frame(predictorBody, nil, { Size = UDim2.new(1, 0, 0, 100), BackgroundTransparency = 1 })
-		list(historyContent, 5)
+		list(historyContent, HISTORY_ROW_GAP)
 		local itemCount = 0
 		local contentHeight = 0
-		local function addItem(height, transparency)
+		local function addItem(height, transparency, color)
 			itemCount = itemCount + 1
 			local item = frame(historyContent, 10, {
 				Size = UDim2.new(1, 0, 0, height), LayoutOrder = itemCount,
-				BackgroundColor3 = WHITE, BackgroundTransparency = transparency,
+				BackgroundColor3 = color or WHITE, BackgroundTransparency = transparency,
 			})
-			contentHeight = contentHeight + height + (itemCount > 1 and 5 or 0)
+			contentHeight = contentHeight + height + (itemCount > 1 and HISTORY_ROW_GAP or 0)
 			return item
 		end
-		local gridItem = addItem(126, 1)
+		local gridItem = addItem(184, 1)
+		gridItem.ClipsDescendants = true
 		local grid = frame(gridItem, nil, { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 })
 		new("UIGridLayout", { CellSize = UDim2.fromOffset(134, 58), CellPadding = UDim2.fromOffset(5, 5), SortOrder = Enum.SortOrder.LayoutOrder, Parent = grid })
 		for index, name in ipairs(COLORS) do
 			local tile = frame(grid, 7, { Size = UDim2.fromOffset(134, 58), LayoutOrder = index, BackgroundColor3 = rgb(24, 24, 34), BackgroundTransparency = 0.08 })
+			gradient(tile, { Rotation = 90, Color = ColorSequence.new(rgb(30, 30, 42), rgb(11, 11, 16)) })
 			stroke(tile, COLOR_RGB[name], 1, 0.35)
 			frame(tile, 0, { Position = UDim2.fromOffset(7, 7), Size = UDim2.fromOffset(9, 9), BackgroundColor3 = COLOR_RGB[name] })
 			text(tile, name, 10, COLOR_RGB[name], { Position = UDim2.fromOffset(21, 5), Size = UDim2.new(1, -28, 0, 14), Font = Enum.Font.GothamBold })
 			colorLabels[name] = {
 				roll = text(tile, "Выпало: —", 8, WHITE, { Position = UDim2.fromOffset(8, 24), Size = UDim2.new(1, -16, 0, 12) }),
-				win = text(tile, "Победы: —", 8, MIST, { Position = UDim2.fromOffset(8, 39), Size = UDim2.new(1, -16, 0, 12) }),
+				win = text(tile, "Винрейт: —", 8, MIST, { Position = UDim2.fromOffset(8, 39), Size = UDim2.new(1, -16, 0, 12) }),
 			}
 		end
 		local historyTitle = addItem(18, 1)
-		text(historyTitle, "Предыдущие результаты", 9, WHITE, { Size = UDim2.fromScale(1, 1), Font = Enum.Font.GothamBold })
+		text(historyTitle, "ИСТОРИЯ  ·  последние результаты", 9, WHITE, { Size = UDim2.fromScale(1, 1), Font = Enum.Font.GothamBold })
 		staticContentHeight = contentHeight
 		for rowIndex = 1, VISIBLE_HISTORY do
-			local rowObject = addItem(42, 0.94)
+			local rowObject = addItem(HISTORY_ROW_HEIGHT, 0.08, rgb(24, 24, 34))
+			rowObject.Name = "HistoryRow_" .. rowIndex
+			local accent = frame(rowObject, 0, {
+				Name = "OutcomeAccent", Position = UDim2.fromOffset(0, 6), Size = UDim2.fromOffset(3, HISTORY_ROW_HEIGHT - 12),
+				BackgroundColor3 = MIST, ZIndex = 2,
+			})
+			local border = stroke(rowObject, WHITE, 1, 0.75)
 			historyRows[rowIndex] = {
-				object = rowObject,
-				title = text(rowObject, "", 9, WHITE, { Position = UDim2.fromOffset(8, 4), Size = UDim2.new(1, -16, 0, 13), Font = Enum.Font.GothamBold }),
-				detail = text(rowObject, "", 8, MIST, { Position = UDim2.fromOffset(8, 18), Size = UDim2.new(1, -16, 0, 11) }),
-				rounds = text(rowObject, "", 7, MIST, { Position = UDim2.fromOffset(8, 30), Size = UDim2.new(1, -16, 0, 10) }),
+				object = rowObject, accent = accent, border = border,
+				title = text(rowObject, "", 9, WHITE, { Position = UDim2.fromOffset(14, 7), Size = UDim2.new(1, -24, 0, 14), Font = Enum.Font.GothamBold }),
+				detail = text(rowObject, "", 8, MIST, { Position = UDim2.fromOffset(14, 25), Size = UDim2.new(1, -24, 0, 12) }),
+				rounds = text(rowObject, "", 8, MIST, { Position = UDim2.fromOffset(14, 41), Size = UDim2.new(1, -24, 0, 11) }),
 			}
 		end
 
@@ -9131,7 +9265,25 @@ do
 	local function onState(state)
 		if not enabled or type(state) ~= "table" then return end
 		currentState = state
-		if state.Phase == "Rolling" and type(state.Result) == "table" then recordResult(state) end
+		local phase = state.Phase
+		local gameId = resultKey(state)
+		if phase == "Color" or (gameId and lastGameId and gameId ~= lastGameId) then
+			lastOutcome, lastResultSignature = nil, nil
+		end
+		-- Do not wait for Rolling: some servers send the final Result in
+		-- Finished or in a state without a phase.
+		local outcome = phase ~= "Color" and resultOutcome(state) or nil
+		if outcome then
+			local key = resultKey(state)
+			if not key or not seenResults[key] then recordResult(state) end
+			local signature = resultSignature(state, outcome)
+			if signature ~= lastResultSignature then
+				lastResultSignature, lastOutcome = signature, outcome
+				local message = outcome == "win" and "YOU WON" or outcome == "loss" and "YOU LOST" or "НИЧЬЯ"
+				toast(message, true)
+			end
+		end
+		if gameId then lastGameId = gameId end
 		render()
 	end
 	local function attachState()
