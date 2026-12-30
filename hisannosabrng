@@ -8602,9 +8602,10 @@ do
 	}
 	local COLOR_SET = {}
 	for _, name in ipairs(COLORS) do COLOR_SET[name] = true end
-	local MAX_HISTORY, VISIBLE_HISTORY = 40, 8
+	local MAX_HISTORY, VISIBLE_HISTORY = 40, 5
+	local PANEL_WIDTH, PANEL_HEIGHT, COLLAPSED_HEIGHT = 300, 420, 52
 	local enabled, collapsed = false, false
-	local predictorGui, predictorWindow, predictorBody, historyContent
+	local predictorGui, predictorWindow, predictorBody, predictorScale, historyContent
 	local statusLabel, recommendationLabel, currentLabel, collapseLabel
 	local colorLabels, historyRows = {}, {}
 	local staticContentHeight = 0
@@ -8614,6 +8615,7 @@ do
 	local history = {}
 	local seenResults = {}
 	local dragActive, dragStart, dragOrigin
+	local lastViewX, lastViewY, lastLayoutCollapsed
 
 	local function cleanText(value, maxLength)
 		value = tostring(value or ""):gsub("[\r\n\t]", " ")
@@ -8773,9 +8775,11 @@ do
 		disconnectState()
 		disconnectUI()
 		if predictorGui then predictorGui:Destroy() end
-		predictorGui, predictorWindow, predictorBody, historyContent = nil, nil, nil, nil
+		predictorGui, predictorWindow, predictorBody, predictorScale, historyContent = nil, nil, nil, nil, nil
 		statusLabel, recommendationLabel, currentLabel, collapseLabel = nil, nil, nil, nil
 		colorLabels, historyRows = {}, {}
+		currentState = nil
+		lastViewX, lastViewY, lastLayoutCollapsed = nil, nil, nil
 	end
 
 	local function findStateRemote()
@@ -8815,7 +8819,7 @@ do
 		local side = currentState and localSide(currentState) or nil
 		local picked = side and type(currentState.Picked) == "table" and currentState.Picked[side] or nil
 		currentLabel.Text = "Current pick: " .. (colorName(picked) or "not set")
-		recommendationLabel.Text = "Suggested picks: " .. recommendation(stats)
+		recommendationLabel.Text = "Suggested: " .. recommendation(stats)
 		for _, name in ipairs(COLORS) do
 			local item = stats[name]
 			colorLabels[name].roll.Text = "Dice: " .. percentText(percent(item.rolls, totalRolls)) .. "  (" .. item.rolls .. ")"
@@ -8847,9 +8851,28 @@ do
 			end
 		end
 		local contentHeight = staticContentHeight
-		if visible > 0 then contentHeight = contentHeight + 6 + visible * 52 + (visible - 1) * 6 end
+		if visible > 0 then contentHeight = contentHeight + 5 + visible * 42 + (visible - 1) * 5 end
 		historyContent.Size = UDim2.new(1, 0, 0, contentHeight)
 		predictorBody.CanvasSize = UDim2.fromOffset(0, contentHeight)
+	end
+
+	local function layoutPredictor(force)
+		if not predictorGui or not predictorWindow or not predictorScale or not predictorBody then return end
+		local view = predictorGui.AbsoluteSize
+		if view.X < 1 or view.Y < 1 then return end
+		local height = collapsed and COLLAPSED_HEIGHT or PANEL_HEIGHT
+		if not force and view.X == lastViewX and view.Y == lastViewY and collapsed == lastLayoutCollapsed then return end
+		lastViewX, lastViewY, lastLayoutCollapsed = view.X, view.Y, collapsed
+		local scale = math.min(1, (view.X - 24) / PANEL_WIDTH, (view.Y - 24) / height)
+		scale = math.max(0.35, scale)
+		predictorScale.Scale = scale
+		predictorWindow.Size = UDim2.fromOffset(PANEL_WIDTH, height)
+		predictorBody.Visible = not collapsed
+		-- AnchorPoint is (0, 0), so the right edge stays on the screen after scaling.
+		local scaledWidth, scaledHeight = PANEL_WIDTH * scale, height * scale
+		local x = math.max(12, view.X - scaledWidth - 12)
+		local y = math.max(12, (view.Y - scaledHeight) * 0.5)
+		predictorWindow.Position = UDim2.fromOffset(x, y)
 	end
 
 	local function ensureWindow()
@@ -8858,31 +8881,31 @@ do
 			Name = "HISANNO_DicePredictor", ResetOnSpawn = false, IgnoreGuiInset = true,
 			ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 1000, Parent = root,
 		})
-		predictorWindow = frame(predictorGui, 18, {
-			Name = "Window", Position = UDim2.new(0.5, -190, 0.5, -300), Size = UDim2.fromOffset(380, 600),
-			BackgroundColor3 = rgb(12, 12, 18), ZIndex = 1,
+		predictorWindow = frame(predictorGui, 14, {
+			Name = "Window", AnchorPoint = Vector2.new(0, 0), Position = UDim2.new(1, -312, 0.5, -210),
+			Size = UDim2.fromOffset(PANEL_WIDTH, PANEL_HEIGHT), BackgroundColor3 = rgb(12, 12, 18), ZIndex = 1,
 		})
-		gradient(predictorWindow, { Rotation = 90, Color = ColorSequence.new(rgb(28, 28, 40), rgb(8, 8, 13)) })
-		stroke(predictorWindow, WHITE, 1.5, 0.3)
-		local header = frame(predictorWindow, nil, { Size = UDim2.new(1, 0, 0, 54), BackgroundTransparency = 1, ZIndex = 2 })
-		text(header, "Dice Predictor", 16, WHITE, { Position = UDim2.fromOffset(14, 14), Size = UDim2.fromOffset(124, 24), Font = Enum.Font.GothamBlack })
-		local tag = frame(header, 8, { Position = UDim2.fromOffset(140, 16), Size = UDim2.fromOffset(82, 21), BackgroundColor3 = rgb(255, 220, 70), ZIndex = 3 })
-		text(tag, "EXCLUSIVE", 9, INK, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold })
-		local dragArea = hit(header, { Size = UDim2.new(1, -104, 0, 54), ZIndex = 1 })
+		gradient(predictorWindow, { Rotation = 90, Color = ColorSequence.new(rgb(30, 30, 42), rgb(11, 11, 16)) })
+		stroke(predictorWindow, theme.a, 1, 0.45)
+		predictorScale = new("UIScale", { Scale = 1, Parent = predictorWindow })
+		local header = frame(predictorWindow, nil, { Size = UDim2.new(1, 0, 0, 48), BackgroundTransparency = 1, ZIndex = 2 })
+		text(header, "Dice Predictor", 12, WHITE, { Position = UDim2.fromOffset(12, 13), Size = UDim2.fromOffset(104, 20), Font = Enum.Font.GothamBlack })
+		local tag = frame(header, 7, { Position = UDim2.fromOffset(122, 14), Size = UDim2.fromOffset(70, 19), BackgroundColor3 = rgb(255, 220, 70), ZIndex = 3 })
+		text(tag, "EXCLUSIVE", 8, INK, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold })
+		local dragArea = hit(header, { Size = UDim2.new(1, -82, 0, 48), ZIndex = 1 })
 		local function headerButton(caption, x, callback)
-			local button = hit(header, { Position = UDim2.fromOffset(x, 13), Size = UDim2.fromOffset(28, 28), BackgroundColor3 = OFF, BackgroundTransparency = 0.15, ZIndex = 4 })
-			corner(8).Parent = button
-			local label = text(button, caption, 13, WHITE, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold, ZIndex = 5 })
+			local button = hit(header, { Position = UDim2.fromOffset(x, 12), Size = UDim2.fromOffset(24, 24), BackgroundColor3 = OFF, BackgroundTransparency = 0.15, ZIndex = 4 })
+			corner(7).Parent = button
+			local label = text(button, caption, 12, WHITE, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold, ZIndex = 5 })
 			uiConnect(button.Activated, callback)
 			return label
 		end
-		collapseLabel = headerButton("−", 302, function()
+		collapseLabel = headerButton("−", 236, function()
 			collapsed = not collapsed
-			predictorWindow.Size = UDim2.fromOffset(380, collapsed and 58 or 600)
-			predictorBody.Visible = not collapsed
 			collapseLabel.Text = collapsed and "+" or "−"
+			layoutPredictor(true)
 		end)
-		headerButton("X", 338, function()
+		headerButton("X", 266, function()
 			if Controls.dicePredictor then
 				Controls.dicePredictor(false)
 				save()
@@ -8892,16 +8915,16 @@ do
 				closePredictor()
 			end
 		end)
-		frame(header, nil, { Position = UDim2.fromOffset(0, 53), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = WHITE, BackgroundTransparency = 0.75, ZIndex = 3 })
+		gradient(frame(header, nil, { Position = UDim2.fromOffset(0, 47), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = WHITE, BackgroundTransparency = 0.25, ZIndex = 3 }), { Color = accent() })
 
 		predictorBody = new("ScrollingFrame", {
-			Position = UDim2.fromOffset(12, 64), Size = UDim2.new(1, -24, 1, -76),
+			Position = UDim2.fromOffset(10, 56), Size = UDim2.new(1, -20, 1, -66),
 			BackgroundTransparency = 1, ScrollBarThickness = 3, ScrollBarImageColor3 = WHITE,
 			ScrollBarImageTransparency = 0.55, ScrollingDirection = Enum.ScrollingDirection.Y,
 			CanvasSize = UDim2.new(), Parent = predictorWindow,
 		})
 		historyContent = frame(predictorBody, nil, { Size = UDim2.new(1, 0, 0, 100), BackgroundTransparency = 1 })
-		list(historyContent, 6)
+		list(historyContent, 5)
 		local itemCount = 0
 		local contentHeight = 0
 		local function addItem(height, transparency)
@@ -8910,44 +8933,44 @@ do
 				Size = UDim2.new(1, 0, 0, height), LayoutOrder = itemCount,
 				BackgroundColor3 = WHITE, BackgroundTransparency = transparency,
 			})
-			contentHeight = contentHeight + height + (itemCount > 1 and 6 or 0)
+			contentHeight = contentHeight + height + (itemCount > 1 and 5 or 0)
 			return item
 		end
-		local statusItem = addItem(24, 1)
-		statusLabel = text(statusItem, "Waiting for a Color Dice duel", 11, WHITE, { Size = UDim2.fromScale(1, 1), Font = Enum.Font.GothamBold })
-		local noticeItem = addItem(46, 0.94)
-		text(noticeItem, "No 100% guarantee. Percentages are estimates from your saved results, not game odds.", 10, rgb(255, 220, 70), {
-			Position = UDim2.fromOffset(10, 7), Size = UDim2.new(1, -20, 1, -14), TextWrapped = true,
+		local statusItem = addItem(20, 1)
+		statusLabel = text(statusItem, "Waiting for a Color Dice duel", 10, WHITE, { Size = UDim2.fromScale(1, 1), Font = Enum.Font.GothamBold })
+		local noticeItem = addItem(36, 0.94)
+		text(noticeItem, "No 100% guarantee — local estimates only.", 9, rgb(255, 220, 70), {
+			Position = UDim2.fromOffset(8, 5), Size = UDim2.new(1, -16, 1, -10), TextWrapped = true,
 			TextTruncate = Enum.TextTruncate.None, TextYAlignment = Enum.TextYAlignment.Top,
 		})
-		local recommendationItem = addItem(58, 0.9)
-		text(recommendationItem, "HISTORY-BASED RECOMMENDATION", 9, MIST, { Position = UDim2.fromOffset(10, 7), Size = UDim2.new(1, -20, 0, 13), Font = Enum.Font.GothamBold })
-		recommendationLabel = text(recommendationItem, "Suggested picks: No data — pick any color", 12, WHITE, { Position = UDim2.fromOffset(10, 27), Size = UDim2.new(1, -20, 0, 22), Font = Enum.Font.GothamBold })
-		local currentItem = addItem(20, 1)
-		currentLabel = text(currentItem, "Current pick: not set", 10, MIST, { Size = UDim2.fromScale(1, 1) })
-		local gridItem = addItem(216, 1)
+		local recommendationItem = addItem(48, 0.9)
+		text(recommendationItem, "HISTORY-BASED RECOMMENDATION", 8, MIST, { Position = UDim2.fromOffset(8, 5), Size = UDim2.new(1, -16, 0, 11), Font = Enum.Font.GothamBold })
+		recommendationLabel = text(recommendationItem, "Suggested: No data — pick any color", 11, WHITE, { Position = UDim2.fromOffset(8, 22), Size = UDim2.new(1, -16, 0, 20), Font = Enum.Font.GothamBold })
+		local currentItem = addItem(16, 1)
+		currentLabel = text(currentItem, "Current pick: not set", 9, MIST, { Size = UDim2.fromScale(1, 1) })
+		local gridItem = addItem(126, 1)
 		local grid = frame(gridItem, nil, { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 })
-		new("UIGridLayout", { CellSize = UDim2.fromOffset(170, 68), CellPadding = UDim2.fromOffset(6, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = grid })
+		new("UIGridLayout", { CellSize = UDim2.fromOffset(134, 58), CellPadding = UDim2.fromOffset(5, 5), SortOrder = Enum.SortOrder.LayoutOrder, Parent = grid })
 		for index, name in ipairs(COLORS) do
-			local tile = frame(grid, 8, { Size = UDim2.fromOffset(170, 68), LayoutOrder = index, BackgroundColor3 = rgb(24, 24, 34), BackgroundTransparency = 0.08 })
+			local tile = frame(grid, 7, { Size = UDim2.fromOffset(134, 58), LayoutOrder = index, BackgroundColor3 = rgb(24, 24, 34), BackgroundTransparency = 0.08 })
 			stroke(tile, COLOR_RGB[name], 1, 0.35)
-			frame(tile, 0, { Position = UDim2.fromOffset(9, 10), Size = UDim2.fromOffset(12, 12), BackgroundColor3 = COLOR_RGB[name] })
-			text(tile, name, 11, COLOR_RGB[name], { Position = UDim2.fromOffset(28, 7), Size = UDim2.new(1, -36, 0, 16), Font = Enum.Font.GothamBold })
+			frame(tile, 0, { Position = UDim2.fromOffset(7, 7), Size = UDim2.fromOffset(9, 9), BackgroundColor3 = COLOR_RGB[name] })
+			text(tile, name, 10, COLOR_RGB[name], { Position = UDim2.fromOffset(21, 5), Size = UDim2.new(1, -28, 0, 14), Font = Enum.Font.GothamBold })
 			colorLabels[name] = {
-				roll = text(tile, "Dice: —", 9, WHITE, { Position = UDim2.fromOffset(10, 29), Size = UDim2.new(1, -20, 0, 13) }),
-				win = text(tile, "Win: —", 9, MIST, { Position = UDim2.fromOffset(10, 46), Size = UDim2.new(1, -20, 0, 13) }),
+				roll = text(tile, "Dice: —", 8, WHITE, { Position = UDim2.fromOffset(8, 24), Size = UDim2.new(1, -16, 0, 12) }),
+				win = text(tile, "Win: —", 8, MIST, { Position = UDim2.fromOffset(8, 39), Size = UDim2.new(1, -16, 0, 12) }),
 			}
 		end
-		local historyTitle = addItem(22, 1)
-		text(historyTitle, "Previous results (newest first)", 10, WHITE, { Size = UDim2.fromScale(1, 1), Font = Enum.Font.GothamBold })
+		local historyTitle = addItem(18, 1)
+		text(historyTitle, "Previous results (newest first)", 9, WHITE, { Size = UDim2.fromScale(1, 1), Font = Enum.Font.GothamBold })
 		staticContentHeight = contentHeight
 		for rowIndex = 1, VISIBLE_HISTORY do
-			local rowObject = addItem(52, 0.94)
+			local rowObject = addItem(42, 0.94)
 			historyRows[rowIndex] = {
 				object = rowObject,
-				title = text(rowObject, "", 10, WHITE, { Position = UDim2.fromOffset(10, 5), Size = UDim2.new(1, -20, 0, 15), Font = Enum.Font.GothamBold }),
-				detail = text(rowObject, "", 9, MIST, { Position = UDim2.fromOffset(10, 22), Size = UDim2.new(1, -20, 0, 13) }),
-				rounds = text(rowObject, "", 8, MIST, { Position = UDim2.fromOffset(10, 36), Size = UDim2.new(1, -20, 0, 12) }),
+				title = text(rowObject, "", 9, WHITE, { Position = UDim2.fromOffset(8, 4), Size = UDim2.new(1, -16, 0, 13), Font = Enum.Font.GothamBold }),
+				detail = text(rowObject, "", 8, MIST, { Position = UDim2.fromOffset(8, 18), Size = UDim2.new(1, -16, 0, 11) }),
+				rounds = text(rowObject, "", 7, MIST, { Position = UDim2.fromOffset(8, 30), Size = UDim2.new(1, -16, 0, 10) }),
 			}
 		end
 
@@ -8970,8 +8993,8 @@ do
 		uiConnect(UIS.InputEnded, function(input)
 			if dragActive and (input == dragActive or input.UserInputType == Enum.UserInputType.MouseButton1) then dragActive = nil end
 		end)
-		predictorWindow.Size = UDim2.fromOffset(380, collapsed and 58 or 600)
-		predictorBody.Visible = not collapsed
+		uiConnect(RunService.RenderStepped, function() layoutPredictor(false) end)
+		layoutPredictor(true)
 		render()
 	end
 
@@ -9235,7 +9258,9 @@ function Internal.fpsBoost(on)
 		boost = { shadows = Lighting.GlobalShadows, effects = {} }
 		pcall(function() Lighting.GlobalShadows = false end)
 		for _, effect in ipairs(Lighting:GetChildren()) do
-			if (effect:IsA("PostEffect") or effect:IsA("BlendEffect")) and effect ~= blur and effect.Enabled then
+			-- Do not disable a game's post effects; only HISANNO-owned effects are safe.
+			if (effect:IsA("PostEffect") or effect:IsA("BlendEffect")) and effect ~= blur
+				and string.find(effect.Name, "HISANNO", 1, true) and effect.Enabled then
 				table.insert(boost.effects, { effect = effect, enabled = effect.Enabled })
 				pcall(function() effect.Enabled = false end)
 			end
@@ -9252,8 +9277,7 @@ function Internal.fpsCap(value)
 	if setfpscap and tonumber(value) then setfpscap(tonumber(value)) end
 end
 
-do -- No Texture: workspace, replicated models and PlayerGui/viewport
-	local GRAY = Color3.fromRGB(128, 128, 128)
+do -- No Texture: world textures only; GUI and gameplay interface are protected
 	local saved, animationSaved, hooked = {}, {}, {}
 	local watchers, animationHooks = {}, {}
 	local roots, rootSet = {}, {}
@@ -9267,8 +9291,19 @@ do -- No Texture: workspace, replicated models and PlayerGui/viewport
 	end
 	addRoot(workspace)
 	addRoot(ReplicatedStorage)
-	addRoot(root)
-	addRoot(LP:FindFirstChildOfClass("PlayerGui"))
+	-- Never scan PlayerGui: game UI, HISANNO and BillboardGui tags stay intact.
+
+	local function isProtectedGui(object)
+		local current = object
+		while current do
+			if current:IsA("GuiObject") or current:IsA("ScreenGui") or current:IsA("BillboardGui")
+				or current:IsA("SurfaceGui") or current:IsA("PlayerGui") then
+				return true
+			end
+			current = current.Parent
+		end
+		return false
+	end
 
 	local function set(object, property, value)
 		pcall(function()
@@ -9286,10 +9321,8 @@ do -- No Texture: workspace, replicated models and PlayerGui/viewport
 	end
 
 	local function applyTexture(object)
-		-- Include living models and brainrots: color/material changes are local
-		-- and every original value is restored when this mode is switched off.
+		-- Keep BasePart colors; remove world textures/material response only.
 		if object:IsA("BasePart") then
-			set(object, "Color", GRAY)
 			set(object, "Material", Enum.Material.SmoothPlastic)
 			set(object, "Reflectance", 0)
 		end
@@ -9308,22 +9341,7 @@ do -- No Texture: workspace, replicated models and PlayerGui/viewport
 			set(object, "Texture", "")
 			if Content and Content.none then set(object, "TextureContent", Content.none) end
 		end
-		if object:IsA("GuiObject") then
-			-- This also covers images and models hosted by ViewportFrame in PlayerGui.
-			set(object, "BackgroundColor3", GRAY)
-			set(object, "BackgroundTransparency", 0)
-		end
-		if object:IsA("ImageLabel") or object:IsA("ImageButton") then
-			set(object, "Image", "")
-			set(object, "ImageTransparency", 1)
-			if Content and Content.none then set(object, "ImageContent", Content.none) end
-		elseif object:IsA("VideoFrame") then
-			set(object, "Video", "")
-			if Content and Content.none then set(object, "VideoContent", Content.none) end
-		elseif object:IsA("ViewportFrame") then
-			set(object, "Ambient", GRAY)
-			set(object, "LightColor", GRAY)
-		end
+		-- GUI objects, images, videos and ViewportFrames are deliberately untouched.
 	end
 
 	local function stopTrack(track)
@@ -9360,6 +9378,7 @@ do -- No Texture: workspace, replicated models and PlayerGui/viewport
 
 	local function process(object)
 		pcall(function()
+			if isProtectedGui(object) then return end
 			applyTexture(object)
 			hookAnimations(object)
 			if object:IsA("AnimationTrack") then stopTrack(object) end
@@ -9485,14 +9504,9 @@ do -- Anti Lag, Ultra Mode: всё возвращается при выключ�
 			end
 		end,
 		ultra = function(object)
-			if object:IsA("Light") or object:IsA("Beam") then
-				set("ultra", object, "Enabled", false)
-			elseif object:IsA("BasePart") then
+			-- Performance only: never hide players, accessories, lights or GUI.
+			if object:IsA("BasePart") then
 				set("ultra", object, "CastShadow", false)
-				local owner = object.Parent
-				if owner and owner:IsA("Accessory") and owner.Parent ~= LP.Character then
-					set("ultra", object, "Transparency", 1) -- аксессуары других игроков
-				end
 			end
 		end,
 	}
