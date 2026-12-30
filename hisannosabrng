@@ -488,6 +488,9 @@ for i = 1, 18 do
 end
 
 local blur = nil
+local function lagMode()
+	return Flags.ultra == true or Flags.boostSwitch == true or Flags.antiLag == true or Flags.noTexture == true
+end
 pcall(function()
 	local previous = Lighting:FindFirstChild("HISANNO_Blur")
 	if previous then previous:Destroy() end
@@ -495,7 +498,7 @@ pcall(function()
 end)
 local state = "intro"
 local function updateBlur()
-	if blur then tween(blur, { Size = (state == "window" and Flags.blur and not Flags.ultra) and 14 or 0 }, 0.35) end
+	if blur then tween(blur, { Size = (state == "window" and Flags.blur and not lagMode()) and 14 or 0 }, 0.35) end
 end
 
 -- Уведомления: выезжают справа ----------------------------------------------
@@ -999,6 +1002,312 @@ end
 local function ding()
 	pcall(function()
 		new("Sound", { SoundId = "rbxasset://sounds/electronicpingshort.wav", Volume = 1, Parent = gui }):Play()
+	end)
+end
+
+do
+	-- Custom sniper sounds and reusable sound controls.
+	local DEFAULT_SNIPER_SOUND_ID = "99278985381737"
+	local sniperSoundObject
+
+	local function normalizeSoundAsset(value)
+		local id = tostring(value or ""):gsub("%s+", "")
+		if id == "" then return nil end
+		id = id:match("^rbxassetid://(%d+)$") or id
+		if id:match("^%d+$") then return "rbxassetid://" .. id end
+		if id:match("^rbxassetid://%d+$") or id:match("^rbxasset://.+$") then return id end
+		return nil
+	end
+
+	local function playSniperSound(rarity)
+		if Flags.sniperSound == false then return end
+		local specific = rarity and Flags["sniperSound" .. rarity .. "Id"] or nil
+		local id = normalizeSoundAsset(specific)
+			or normalizeSoundAsset(Flags.sniperSoundId)
+			or normalizeSoundAsset(DEFAULT_SNIPER_SOUND_ID)
+		if not id then return end
+		task.spawn(function()
+			local ok, err = pcall(function()
+				if not sniperSoundObject or not sniperSoundObject.Parent then
+					sniperSoundObject = new("Sound", { Parent = gui })
+				end
+				local sound = sniperSoundObject
+				if sound.Playing then sound:Stop() end
+				sound.SoundId = id
+				sound.Volume = 1
+				sound:Play()
+			end)
+			if not ok then toast("Could not play sniper sound: " .. tostring(err), true) end
+		end)
+	end
+	Internal.playSniperSound = playSniperSound
+	table.insert(cleanups, function()
+		if sniperSoundObject then
+			pcall(function() sniperSoundObject:Stop() end)
+			pcall(function() sniperSoundObject:Destroy() end)
+			sniperSoundObject = nil
+		end
+	end)
+
+	local function addSoundIdRow(section, id, title, default, optional)
+		default = default or ""
+		local row = newRow(section, 40)
+		text(row, title, 11, WHITE, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(0, 174, 1, 0), Font = Enum.Font.GothamBold })
+		local input = textBox(row, optional and "Use default" or DEFAULT_SNIPER_SOUND_ID, {
+			Position = UDim2.fromOffset(182, 5), Size = UDim2.new(1, -190, 0, 30),
+		})
+		Defaults[id] = default
+		local function set(value)
+			local raw = tostring(value or ""):gsub("%s+", "")
+			local normalized = normalizeSoundAsset(raw)
+			if not normalized then
+				if optional and raw == "" then normalized = ""
+				else normalized = normalizeSoundAsset(default) or "" end
+			end
+			Flags[id] = normalized
+			input.Text = normalized
+		end
+		if type(Flags[id]) ~= "string" and type(Flags[id]) ~= "number" then Flags[id] = default end
+		set(Flags[id])
+		Controls[id] = set
+		connect(input.FocusLost, function()
+			set(input.Text)
+			save()
+			toast(title .. ": " .. (Flags[id] == "" and "default" or Flags[id]))
+		end)
+	end
+	Internal.addSoundIdRow = addSoundIdRow
+
+	-- Persistent find history. Only plain JSON-safe fields are stored.
+	local historyPath = CONFIG.Folder .. "/find_history.json"
+	local history = { records = {}, enabled = Flags.findHistorySave ~= false }
+
+	local function historyNow()
+		local ok, value = pcall(function() return workspace:GetServerTimeNow() end)
+		return ok and value or os.time()
+	end
+
+	local function cleanHistoryData(data, uid)
+		local result = {}
+		for _, key in ipairs({
+			"OwnerUserId", "OwnerDisplayName", "Mutation", "DisplayDuration",
+			"ExpiresAt", "IsLocalServer", "Timestamp", "Source",
+		}) do
+			local value = data[key]
+			if type(value) == "string" or type(value) == "number" or type(value) == "boolean" then
+				result[key] = value
+			end
+		end
+		result.BrainrotName = tostring(data.BrainrotName)
+		result.UID = tostring(uid)
+		return result
+	end
+
+	local function normalizeHistory(source)
+		local result, seen = {}, {}
+		if type(source) ~= "table" then return result end
+		-- Walk backwards so the newest duplicate wins while preserving saved order.
+		for index = #source, 1, -1 do
+			local record = source[index]
+			if type(record) == "table" then
+				local data = type(record.data) == "table" and record.data or record
+				if data.BrainrotName ~= nil then
+					local uidValue = record.uid
+					if uidValue == nil or uidValue == "" then uidValue = data.UID end
+					local uid = tostring(uidValue or "")
+					if uid ~= "" and not seen[uid] then
+						seen[uid] = true
+						local rarity = record.rarity
+						if rarity ~= "OG" and rarity ~= "Celestial" and rarity ~= "Omega" then rarity = nil end
+						table.insert(result, 1, {
+							uid = uid, rarity = rarity, data = cleanHistoryData(data, uid),
+							savedAt = tonumber(record.savedAt) or historyNow(),
+						})
+					end
+				end
+			end
+		end
+		return result
+	end
+
+	local function saveHistory()
+		Flags.findHistory = history.records
+		writeJson(historyPath, history.records)
+		save()
+	end
+
+	local function trimHistory()
+		local now = historyNow()
+		while #history.records > 50 do
+			local removeAt = nil
+			for index, record in ipairs(history.records) do
+				local expires = record.data and tonumber(record.data.ExpiresAt) or 0
+				local readyOg = record.rarity == "OG" and expires > now
+				if not readyOg then removeAt = index; break end
+			end
+			-- Ready OG finds are never automatically evicted.
+			if not removeAt then break end
+			table.remove(history.records, removeAt)
+		end
+	end
+
+	local function loadHistory()
+		local hasDisk = false
+		if canSave and isfile then
+			local ok, result = pcall(function() return isfile(historyPath) end)
+			hasDisk = ok and result == true
+		end
+		local source = hasDisk and readJson(historyPath) or Flags.findHistory
+		history.records = normalizeHistory(source)
+		local beforeTrim = #history.records
+		trimHistory()
+		Flags.findHistory = history.records
+		if history.enabled and #history.records ~= beforeTrim then
+			writeJson(historyPath, history.records)
+			save()
+		end
+		return history.records
+	end
+
+	local function recordHistory(data, rarity, uid)
+		if not history.enabled or type(data) ~= "table" or data.BrainrotName == nil then return end
+		uid = tostring(uid or data.UID or "")
+		if uid == "" then return end
+		for index = #history.records, 1, -1 do
+			if history.records[index].uid == uid then table.remove(history.records, index) end
+		end
+		history.records[#history.records + 1] = {
+			uid = uid, rarity = rarity, data = cleanHistoryData(data, uid), savedAt = historyNow(),
+		}
+		trimHistory()
+		saveHistory()
+	end
+
+	local function clearHistory()
+		history.records = {}
+		saveHistory()
+	end
+
+	local function setHistoryEnabled(on)
+		history.enabled = on == true
+		Flags.findHistorySave = history.enabled
+		if history.enabled then saveHistory() else save() end
+	end
+
+	history.load = loadHistory
+	history.record = recordHistory
+	history.clear = clearHistory
+	history.setEnabled = setHistoryEnabled
+	Internal.findHistoryStore = history
+	Internal.findHistorySave = setHistoryEnabled
+	loadHistory()
+
+	-- No Walk: save and restore each Humanoid's movement values.
+	local noWalk = { enabled = false, saved = {} }
+	local function restoreNoWalk()
+		for humanoid, original in pairs(noWalk.saved) do
+			for property, value in pairs(original) do
+				pcall(function() humanoid[property] = value end)
+			end
+		end
+		noWalk.saved = {}
+	end
+	local function applyNoWalk(humanoid)
+		if not noWalk.enabled or not humanoid or noWalk.saved[humanoid] then return end
+		local original = {}
+		for _, property in ipairs({ "WalkSpeed", "JumpPower", "JumpHeight" }) do
+			local ok, value = pcall(function() return humanoid[property] end)
+			if ok and value ~= nil then original[property] = value end
+		end
+		noWalk.saved[humanoid] = original
+		for property in pairs(original) do
+			pcall(function() humanoid[property] = 0 end)
+		end
+	end
+	local function setNoWalk(on)
+		on = on == true
+		if noWalk.enabled == on then return end
+		noWalk.enabled = on
+		if on then
+			local character = LP.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			if humanoid then applyNoWalk(humanoid) end
+		else
+			restoreNoWalk()
+		end
+	end
+	connect(LP.CharacterAdded, function(character)
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if humanoid then applyNoWalk(humanoid) end
+	end)
+	Internal.noWalk = setNoWalk
+	table.insert(cleanups, function() noWalk.enabled = false; restoreNoWalk() end)
+	if Flags.noWalk == true then setNoWalk(true) end
+
+	-- Repeating Global Chat messages through the game's existing RBXGeneral channel.
+	local autoChat = { enabled = false, generation = 0, warned = false, delay = nil }
+	local function sendGlobalChat(message)
+		message = tostring(message or ""):match("^%s*(.-)%s*$")
+		if message == "" then return false end
+		if #message > 250 then
+			toast("Global chat message is too long (250 characters max)", true)
+			return false
+		end
+		local ok, err = pcall(function()
+			local channels = TextChatService.TextChannels
+			local general = channels and channels.RBXGeneral
+			if not general then error("RBXGeneral is unavailable") end
+			general:SendAsync(message)
+		end)
+		if not ok then
+			if not autoChat.warned then toast("Global chat is unavailable: " .. tostring(err), true) end
+			autoChat.warned = true
+			return false
+		end
+		autoChat.warned = false
+		return true
+	end
+	local function currentChatDelay()
+		return math.clamp(math.floor(tonumber(Flags.globalChatDelay) or 10), 1, 300)
+	end
+	local function startAutoChat()
+		autoChat.delay = currentChatDelay()
+		autoChat.generation = autoChat.generation + 1
+		local generation = autoChat.generation
+		task.spawn(function()
+			while autoChat.enabled and generation == autoChat.generation do
+				local delay = currentChatDelay()
+				autoChat.delay = delay
+				task.wait(delay)
+				if not autoChat.enabled or generation ~= autoChat.generation then break end
+				local message = tostring(Flags.globalChatMessage or "")
+				if message:match("^%s*$") then
+					if not autoChat.warned then
+						toast("Enter a message in Misc > Global Chat Auto Send", true)
+						autoChat.warned = true
+					end
+				else
+					sendGlobalChat(message)
+				end
+			end
+		end)
+	end
+	local function setAutoGlobalChat(on)
+		on = on == true
+		if autoChat.enabled == on then return end
+		autoChat.enabled = on
+		autoChat.generation = autoChat.generation + 1
+		autoChat.warned = false
+		if on then startAutoChat() end
+	end
+	Internal.autoGlobalChat = setAutoGlobalChat
+	Internal.globalChatSendNow = sendGlobalChat
+	Internal.globalChatDelay = function()
+		if autoChat.enabled and autoChat.delay ~= currentChatDelay() then startAutoChat() end
+	end
+	table.insert(cleanups, function()
+		autoChat.enabled = false
+		autoChat.generation = autoChat.generation + 1
 	end)
 end
 
@@ -7311,7 +7620,7 @@ do
 	end
 
 	-- Auto Fuse Machine
-	local fuse = newSection(admin, "Auto Fuse Machine", "Автоматическое слияние", "plus")
+	local fuse = newSection(admin, "Auto Fuse Machine", "Automatic machine fusion", "plus")
 	addToggle(fuse, "fuseOn", "Fuse Machine", false)
 	Internal._addPopupChoice(fuse, "fuseMaxIncome", "Select Income", {
 		{ label = "1K", value = 1000 },
@@ -7328,7 +7637,7 @@ do
 	}, { Secret = true }, "multi")
 
 	-- Auto Collect Taco
-	local taco = newSection(admin, "Auto Collect Taco", "Автосбор тако", "bag")
+	local taco = newSection(admin, "Auto Collect Taco", "Automatic Taco collection", "bag")
 	addToggle(taco, "tacoOn", "Collect Taco", false)
 	addChoice(taco, "tacoMethod", "Select Method", { "Instant", "Speed Up" }, "Instant")
 
@@ -7667,10 +7976,16 @@ do -- всё в одном блоке, чтобы не копить локаль
 	end
 
 	-- история находок (свежие сверху)
-	local entries, order, serial = {}, {}, 0
-	local empty = place(sniper, card(54), 54)
-	empty.LayoutOrder = 60000
-	text(empty, "Nothing yet. Rare brainrots from the Live Board will appear here.", 11, MIST, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -28, 1, 0), TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Center })
+	local entries, order, serial, keep_entries = {}, {}, 0, {}
+	local empty
+	local function makeEmpty()
+		if empty then return end
+		empty = place(sniper, card(54), 54)
+		empty.LayoutOrder = 60000
+		empty.Visible = not showSettings
+		text(empty, "Nothing yet. Rare brainrots from the Live Board will appear here.", 11, MIST, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -28, 1, 0), TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Center })
+	end
+	makeEmpty()
 
 	local function sourceOf(data) -- откуда брейнрот: FUSE, CODES, иначе ROLL
 		local found = "ROLL"
@@ -7684,14 +7999,35 @@ do -- всё в одном блоке, чтобы не копить локаль
 		return found
 	end
 
-	local function addEntry(data, rarity, uid)
+	local function trimEntries()
+		while #order > 12 do
+			local now = serverNow()
+			local removeIndex = nil
+			for index, uid in ipairs(order) do
+				local entry = entries[uid]
+				local readyOg = entry and keep_entries[uid] and entry.rarity == "OG" and entry.expires > now
+				if not readyOg then removeIndex = index; break end
+			end
+			-- Keep ready OG entries instead of automatically evicting them.
+			if not removeIndex then break end
+			local uid = table.remove(order, removeIndex)
+			local entry = entries[uid]
+			if entry then drop(sniper, entry.object) end
+			entries[uid] = nil
+			keep_entries[uid] = nil
+		end
+	end
+
+	local function addEntry(data, rarity, uid, fromHistory, skipHistory)
+		if entries[uid] then return end
 		local name = tostring(data.BrainrotName)
 		local userId = tonumber(data.OwnerUserId) or 0
 		local display = tostring(data.OwnerDisplayName or "?")
 		local mutation = tostring(data.Mutation or "")
 		local duration = tonumber(data.DisplayDuration) or 0
 		local expires = tonumber(data.ExpiresAt) or (serverNow() + duration)
-		local color = rarity and RARITY[rarity].color or MIST
+		local rarityInfo = rarity and RARITY[rarity] or nil
+		local color = rarityInfo and rarityInfo.color or MIST
 		if empty then
 			drop(sniper, empty)
 			empty = nil
@@ -7702,10 +8038,12 @@ do -- всё в одном блоке, чтобы не копить локаль
 		object.LayoutOrder = 50000 - serial
 		object.Visible = not showSettings
 		refresh(sniper)
-		local flash = sniper.cards[#sniper.cards].flash
-		flash.BackgroundColor3 = color
-		flash.BackgroundTransparency = 0.45
-		tween(flash, { BackgroundTransparency = 1 }, 1.1)
+		if not fromHistory then
+			local flash = sniper.cards[#sniper.cards].flash
+			flash.BackgroundColor3 = color
+			flash.BackgroundTransparency = 0.45
+			tween(flash, { BackgroundTransparency = 1 }, 1.1)
+		end
 		frame(object, 2, { Position = UDim2.fromOffset(0, 16), Size = UDim2.fromOffset(3, 118), BackgroundColor3 = color })
 
 		local ring = frame(object, 0, { Position = UDim2.fromOffset(12, 10), Size = UDim2.fromOffset(56, 56), BackgroundColor3 = INK })
@@ -7716,7 +8054,7 @@ do -- всё в одном блоке, чтобы не копить локаль
 			return text(box, str, 9, ink, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBlack })
 		end
 		badge(68, sourceOf(data), rgb(40, 40, 56), WHITE)
-		badge(82, rarity and string.upper(rarity) or (targeted(name) and "TARGET" or "COMMON"), color, INK)
+		badge(82, rarityInfo and string.upper(rarity) or (targeted(name) and "TARGET" or "COMMON"), color, INK)
 		local mutationText = badge(96, mutation ~= "" and mutation or "No mutation", rgb(40, 40, 56), WHITE)
 
 		text(object, name, 15, color, { Position = UDim2.fromOffset(82, 8), Size = UDim2.new(1, -182, 0, 19), Font = Enum.Font.GothamBlack })
@@ -7727,14 +8065,20 @@ do -- всё в одном блоке, чтобы не копить локаль
 		text(object, "Lasts " .. duration .. " s, until " .. os.date("%H:%M:%S", math.floor(expires)), 10, MIST, { Position = UDim2.fromOffset(82, 90), Size = UDim2.new(1, -182, 0, 13) })
 
 		local holder = frame(object, 10, { Position = UDim2.new(1, -92, 0, 8), Size = UDim2.fromOffset(84, 66), BackgroundColor3 = WHITE, BackgroundTransparency = 0.95 })
-		if not drawModel(holder, name) then icon(holder, "sniper", 30, 27, 18, color) end
+		if fromHistory then
+			icon(holder, "sniper", 30, 27, 18, color)
+		elseif not drawModel(holder, name) then
+			icon(holder, "sniper", 30, 27, 18, color)
+		end
 		local left = text(object, "", 13, WHITE, { Position = UDim2.new(1, -92, 0, 76), Size = UDim2.fromOffset(84, 16), TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold })
 		text(object, "found " .. os.date("%H:%M:%S"), 9, MIST, { Position = UDim2.new(1, -96, 0, 93), Size = UDim2.fromOffset(92, 12), TextXAlignment = Enum.TextXAlignment.Center })
 
-		local entry = { object = object, data = data, expires = expires, left = left }
+		local entry = { object = object, data = data, expires = expires, left = left, rarity = rarity }
+		if rarity == "OG" and expires > serverNow() then keep_entries[uid] = true else keep_entries[uid] = nil end
 		function entry.apply(newData)
 			entry.data = newData
 			entry.expires = tonumber(newData.ExpiresAt) or entry.expires
+			if entry.rarity == "OG" and entry.expires > serverNow() then keep_entries[uid] = true else keep_entries[uid] = nil end
 			local here = newData.IsLocalServer == true
 			where.Text = here and "Server: Local (yours)" or "Server: Global (other)"
 			where.TextColor3 = here and rgb(110, 235, 150) or rgb(122, 182, 255)
@@ -7763,27 +8107,36 @@ do -- всё в одном блоке, чтобы не копить локаль
 			press.Activated:Connect(function() sendAction(kind, entry.data) end)
 		end
 
-		task.spawn(function()
-			local ok, username = pcall(function() return Players:GetNameFromUserIdAsync(userId) end)
-			if ok and username then owner.Text = display .. "  @" .. username end
-		end)
+		if not fromHistory then
+			task.spawn(function()
+				local ok, username = pcall(function() return Players:GetNameFromUserIdAsync(userId) end)
+				if ok and username then owner.Text = display .. "  @" .. username end
+			end)
+		end
 
 		entries[uid] = entry
 		table.insert(order, uid)
-		if #order > 12 then
-			local oldest = table.remove(order, 1)
-			drop(sniper, entries[oldest].object)
-			entries[oldest] = nil
+		if not fromHistory and not skipHistory then Internal.findHistoryStore.record(data, rarity, uid) end
+		trimEntries()
+	end
+
+	-- Restore saved finds without writing them back to the history file.
+	for _, record in ipairs(Internal.findHistoryStore.records) do
+		if type(record) == "table" and type(record.data) == "table" then
+			local rarity = RARITY[record.rarity] and record.rarity or nil
+			addEntry(record.data, rarity, record.uid, true)
 		end
 	end
+	found = #order
+	counter.Text = "Found: " .. found
 
 	local function announce(data, rarity)
 		found = found + 1
 		counter.Text = "Found: " .. found
-		local blip = frame(disc, 0, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(math.random(24, 76), math.random(24, 76)), Size = UDim2.fromOffset(10, 10), BackgroundColor3 = rarity and RARITY[rarity].color or WHITE, ZIndex = 5 })
+		local blip = frame(disc, 0, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(math.random(24, 76), math.random(24, 76)), Size = UDim2.fromOffset(10, 10), BackgroundColor3 = (rarity and RARITY[rarity] and RARITY[rarity].color) or WHITE, ZIndex = 5 })
 		tween(blip, { BackgroundTransparency = 1 }, 3)
 		task.delay(3, function() blip:Destroy() end)
-		if Flags.sniperSound then ding() end
+		Internal.playSniperSound(rarity)
 		toast((rarity or "Target") .. ": " .. tostring(data.BrainrotName) .. " owned by " .. tostring(data.OwnerDisplayName), true)
 	end
 
@@ -7816,6 +8169,10 @@ do -- всё в одном блоке, чтобы не копить локаль
 	addToggle(setup, "rarityCelestial", "Celestial (5 brainrots)", true, true)
 	addToggle(setup, "rarityOmega", "Omega (2 brainrots)", true, true)
 	addToggle(setup, "sniperSound", "Sound on find", true, true)
+	Internal.addSoundIdRow(setup, "sniperSoundId", "Default sound Asset ID", "99278985381737", false)
+	Internal.addSoundIdRow(setup, "sniperSoundOGId", "OG sound Asset ID (optional)", "", true)
+	Internal.addSoundIdRow(setup, "sniperSoundCelestialId", "Celestial sound Asset ID (optional)", "", true)
+	Internal.addSoundIdRow(setup, "sniperSoundOmegaId", "Omega sound Asset ID (optional)", "", true)
 	addToggle(setup, "sniperAll", "Show all Live Board entries", false, true)
 	local line = newRow(setup, 40)
 	local input = textBox(line, "Custom brainrot name", { Position = UDim2.fromOffset(6, 5), Size = UDim2.new(1, -136, 0, 30) })
@@ -7851,7 +8208,7 @@ do -- всё в одном блоке, чтобы не копить локаль
 		local now = serverNow()
 		serial = serial + 1
 		local data = { OwnerUserId = LP.UserId, BrainrotName = "Kraken", UID = "test-" .. serial, DisplayDuration = 300, OwnerDisplayName = LP.DisplayName, Mutation = "Diamond", IsLocalServer = true, Timestamp = now, ExpiresAt = now + 300 }
-		addEntry(data, "OG", data.UID)
+		addEntry(data, "OG", data.UID, nil, true)
 		announce(data, "OG")
 	end)
 
@@ -7872,6 +8229,20 @@ do -- всё в одном блоке, чтобы не копить локаль
 		tween(sniper.scroll, { Position = UDim2.fromOffset(0, 0) }, 0.35, Enum.EasingStyle.Quint)
 	end)
 	applyView()
+
+	Internal.clearFindHistory = function()
+		for _, uid in ipairs(order) do
+			local entry = entries[uid]
+			if entry then drop(sniper, entry.object) end
+		end
+		entries, order, keep_entries = {}, {}, {}
+		Internal.findHistoryStore.clear()
+		found = 0
+		counter.Text = "Found: 0"
+		makeEmpty()
+		refresh(sniper)
+		toast("Find history cleared", true)
+	end
 
 	-- подключение к Live Board и обратный отсчет
 	local function connectBoard()
@@ -7943,6 +8314,40 @@ do
 	local screen = newSection(misc, "Screen", "Clean view for recording", "screen", true)
 	Flags.hideHud = false
 	addToggle(screen, "hideHud", "Hide game UI", false)
+end
+
+do
+	local historySection = newSection(misc, "Find History", "Saved finds survive rejoin", "clock", true)
+	addToggle(historySection, "findHistorySave", "Save find history", true, true)
+	addAction(historySection, "Clear saved finds", "Clear", function()
+		if Internal.clearFindHistory then Internal.clearFindHistory() end
+	end)
+
+	local chatSection = newSection(misc, "Global Chat Auto Send", "Repeat a message on a timer", "chat", true)
+	Defaults.globalChatMessage = ""
+	addToggle(chatSection, "autoGlobalChat", "Auto send to Global Chat", false)
+	local messageRow = newRow(chatSection, 40)
+	text(messageRow, "Message", 12, WHITE, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(0, 90, 1, 0), Font = Enum.Font.GothamBold })
+	local messageInput = textBox(messageRow, "Message to send", { Position = UDim2.fromOffset(106, 5), Size = UDim2.new(1, -114, 0, 30) })
+	messageInput.Text = tostring(Flags.globalChatMessage or "")
+	local function setMessage()
+		Flags.globalChatMessage = messageInput.Text
+		save()
+	end
+	Controls.globalChatMessage = function(value)
+		messageInput.Text = tostring(value or "")
+		Flags.globalChatMessage = messageInput.Text
+	end
+	connect(messageInput.FocusLost, setMessage)
+	addSlider(chatSection, "globalChatDelay", "Delay (seconds)", 1, 300, 10, function(value) return value .. " s" end)
+	addAction(chatSection, "Send once", "Send", function()
+		setMessage()
+		if Flags.globalChatMessage:match("^%s*$") then
+			toast("Enter a message first", true)
+		else
+			Internal.globalChatSendNow(Flags.globalChatMessage)
+		end
+	end)
 end
 
 -- Server --------------------------------------------------------------------
@@ -8093,7 +8498,7 @@ function Internal.blur()
 	updateBlur()
 end
 function Internal.particles(on)
-	fx.Visible = on
+	fx.Visible = on and not lagMode()
 end
 
 local unload
@@ -8147,16 +8552,18 @@ local boost = nil
 function Internal.fpsBoost(on)
 	if on and not boost then
 		boost = { shadows = Lighting.GlobalShadows, effects = {} }
-		Lighting.GlobalShadows = false
+		pcall(function() Lighting.GlobalShadows = false end)
 		for _, effect in ipairs(Lighting:GetChildren()) do
-			if effect:IsA("PostEffect") and effect ~= blur and effect.Enabled then
-				effect.Enabled = false
-				table.insert(boost.effects, effect)
+			if (effect:IsA("PostEffect") or effect:IsA("BlendEffect")) and effect ~= blur and effect.Enabled then
+				table.insert(boost.effects, { effect = effect, enabled = effect.Enabled })
+				pcall(function() effect.Enabled = false end)
 			end
 		end
 	elseif not on and boost then
-		Lighting.GlobalShadows = boost.shadows
-		for _, effect in ipairs(boost.effects) do effect.Enabled = true end
+		pcall(function() Lighting.GlobalShadows = boost.shadows end)
+		for _, item in ipairs(boost.effects) do
+			pcall(function() item.effect.Enabled = item.enabled end)
+		end
 		boost = nil
 	end
 end
@@ -8261,7 +8668,7 @@ do -- No Texture, Anti Lag, Ultra Mode: всё возвращается при �
 		switch("antiLag", ultra or Flags.antiLag == true)
 		switch("ultra", ultra)
 		Internal.fpsBoost(ultra or Flags.boostSwitch == true)
-		fx.Visible = not ultra and Flags.particles ~= false
+		fx.Visible = not lagMode() and Flags.particles ~= false
 		updateBlur()
 		for _, effect in ipairs(Lighting:GetChildren()) do
 			if ultra and effect:IsA("Atmosphere") then set("ultra", effect, "Density", 0) end
@@ -8355,7 +8762,8 @@ do
 	end)
 	paint(drawConfigs)
 
-	local speed = newSection(config, "Performance", "If the game lags", "bolt", true)
+	local speed = newSection(misc, "Performance", "Graphics, FPS and movement", "bolt", true)
+	addToggle(speed, "noWalk", "No Walk (walk & jump)", false)
 	addToggle(speed, "ultra", "Ultra Mode (everything)", false)
 	addToggle(speed, "noTexture", "No Texture", false)
 	addToggle(speed, "boostSwitch", "FPS Boost", false)
@@ -8649,11 +9057,12 @@ connect(RunService.RenderStepped, function(step)
 	step = step or 0.016
 	frames = frames + 1
 	local now = os.clock()
-	for _, item in ipairs(rims) do item.gradient.Rotation = (now * item.speed) % 360 end
-	local slide = Vector2.new(((now * 0.55) % 3) - 1.5, 0)
-	for _, item in ipairs(sheens) do item.Offset = slide end
+	if not lagMode() then
+		for _, item in ipairs(rims) do item.gradient.Rotation = (now * item.speed) % 360 end
+		local slide = Vector2.new(((now * 0.55) % 3) - 1.5, 0)
+		for _, item in ipairs(sheens) do item.Offset = slide end
 
-	if window.Visible then
+		if window.Visible then
 		titleShine.Offset = Vector2.new(((now * 0.7) % 2.4) - 1.2, 0)
 		if titleSpark then
 			local size = 11 + 6 * math.abs(math.sin(now * 2.1))
@@ -8678,7 +9087,8 @@ connect(RunService.RenderStepped, function(step)
 		radar.pulse.Size = UDim2.fromOffset(12 + 88 * phase, 12 + 88 * phase)
 		radar.ring.Transparency = Flags.sniperOn and (0.15 + 0.85 * phase) or 1
 	end
-	if pill.Visible then pillBody.Position = UDim2.fromOffset(0, math.sin(now * 2.2) * 2) end
+		if pill.Visible then pillBody.Position = UDim2.fromOffset(0, math.sin(now * 2.2) * 2) end
+	end
 
 	local left = eventLeft()
 	if left ~= lastLeft then
