@@ -1032,6 +1032,114 @@ do
 		if on == false then stopSniperSound() end
 	end
 
+	local FALLBACK_SNIPER_SOUND_ID = "rbxasset://sounds/electronicpingshort.wav"
+	local SOUND_LOAD_TIMEOUT = 4
+
+	local function failedSoundStatus(status)
+		if status == nil then return false end
+		local ok, name = pcall(function()
+			return type(status) == "string" and status or status.Name
+		end)
+		return ok and (name == "Failure" or name == "TimedOut")
+	end
+
+	local function destroySniperSound(sound)
+		if not sound then return end
+		pcall(function() sound:Stop() end)
+		pcall(function() sound:Destroy() end)
+	end
+
+	local function discardSniperSound(sound)
+		destroySniperSound(sound)
+		if sniperSoundObject == sound then sniperSoundObject = nil end
+	end
+
+	local function waitForSound(sound, generation, usePreload)
+		local contentProvider = game:GetService("ContentProvider")
+		local preloadFinished, preloadError, preloadFailed = false, nil, false
+		if usePreload and contentProvider and contentProvider.PreloadAsync then
+			-- PreloadAsync can yield; keep it separate from the bounded wait below.
+			task.spawn(function()
+				local ok, err = pcall(function()
+					contentProvider:PreloadAsync({ sound }, function(_, status)
+						if failedSoundStatus(status) then preloadFailed = true end
+					end)
+				end)
+				if not ok then preloadError = err end
+				preloadFinished = true
+			end)
+		end
+		local deadline = tick() + SOUND_LOAD_TIMEOUT
+		while tick() < deadline do
+			if generation ~= soundGeneration then return false end
+			local loadOk, loaded = pcall(function() return sound.IsLoaded end)
+			if not loadOk then return false end
+			if loaded then return true end
+			if preloadFailed or (preloadFinished and preloadError) then return false end
+			if contentProvider and contentProvider.GetAssetFetchStatus then
+				local statusOk, status = pcall(function()
+					return contentProvider:GetAssetFetchStatus(sound.SoundId)
+				end)
+				if statusOk and failedSoundStatus(status) then return false end
+			end
+			task.wait(0.05)
+		end
+		return false
+	end
+
+	local function trySniperSound(id, generation, usePreload)
+		if generation ~= soundGeneration then return false, "cancelled" end
+		local sound
+		local ok, err = pcall(function()
+			sound = new("Sound", {
+				SoundId = id, Volume = 1, Looped = false,
+				Parent = game:GetService("SoundService"),
+			})
+			sniperSoundObject = sound
+		end)
+		if not ok then return false, err end
+		if generation ~= soundGeneration then
+			discardSniperSound(sound)
+			return false, "cancelled"
+		end
+
+		local loaded
+		if usePreload == false then
+			-- The built-in fallback must not depend on PreloadAsync succeeding.
+			local playOk, playErr = pcall(function() sound:Play() end)
+			if not playOk then
+				discardSniperSound(sound)
+				return false, playErr
+			end
+			if generation ~= soundGeneration then
+				discardSniperSound(sound)
+				return false, "cancelled"
+			end
+			if sound.Playing == true or sound.IsPlaying == true then return true end
+			loaded = waitForSound(sound, generation, false)
+		else
+			loaded = waitForSound(sound, generation, true)
+		end
+		if generation ~= soundGeneration then
+			discardSniperSound(sound)
+			return false, "cancelled"
+		end
+		if loaded then
+			local playOk, playErr = pcall(function()
+				sound:Play()
+				if sound.Playing ~= true and sound.IsPlaying ~= true then
+					error("Sound did not start playing")
+				end
+			end)
+			if playOk then return true end
+			err = playErr
+		else
+			err = "Sound did not finish loading"
+		end
+		discardSniperSound(sound)
+		return false, err
+	end
+
 	local function playSniperSound(rarity)
 		if Flags.sniperSound == false then
 			stopSniperSound()
@@ -1047,54 +1155,20 @@ do
 		task.spawn(function()
 			if generation ~= soundGeneration then return end
 			if sniperSoundObject then
-				pcall(function() sniperSoundObject:Stop() end)
-				pcall(function() sniperSoundObject:Destroy() end)
+				destroySniperSound(sniperSoundObject)
 				sniperSoundObject = nil
 			end
-			local sound
-			local ok, err = pcall(function()
-				sound = new("Sound", {
-					SoundId = id, Volume = 1, Looped = false,
-					Parent = game:GetService("SoundService"),
-				})
-				sniperSoundObject = sound
-				-- Preload the Sound instance, then start it on the client.
-				local contentProvider = game:GetService("ContentProvider")
-				if contentProvider and contentProvider.PreloadAsync then
-					local preloadOk, preloadErr = pcall(function()
-						contentProvider:PreloadAsync({ sound })
-					end)
-					if not preloadOk then print("[HISANNO] sound preload:", preloadErr) end
+			local played, err = trySniperSound(id, generation)
+			if generation ~= soundGeneration then return end
+			if not played then
+				local fallback = normalizeSoundAsset(FALLBACK_SNIPER_SOUND_ID)
+				if fallback and fallback ~= id then
+					played, err = trySniperSound(fallback, generation, false)
 				end
-				-- A newer find may have replaced this sound while loading.
-				if generation ~= soundGeneration then return end
-				local loadOk, loaded = true, nil
-				for _ = 1, 100 do
-					if generation ~= soundGeneration then return end
-					loadOk, loaded = pcall(function() return sound.IsLoaded end)
-					if not loadOk or loaded ~= false then break end
-					task.wait(0.05)
-				end
-				if generation ~= soundGeneration then return end
-				if loadOk and loaded == false then error("Sound did not finish loading") end
-				sound:Play()
-			end)
-			-- Always clean up a stale sound, including after a preload error.
-			if generation ~= soundGeneration then
-				if sniperSoundObject == sound then sniperSoundObject = nil end
-				if sound then
-					pcall(function() sound:Stop() end)
-					pcall(function() sound:Destroy() end)
-				end
-				return
 			end
-			if not ok then
-				if sniperSoundObject == sound then sniperSoundObject = nil end
-				if sound then
-					pcall(function() sound:Stop() end)
-					pcall(function() sound:Destroy() end)
-				end
-				toast("Could not play sniper sound: " .. tostring(err), true)
+			if generation ~= soundGeneration then return end
+			if not played then
+				toast("Could not play sniper sound: " .. tostring(err or "unknown sound error"), true)
 			end
 		end)
 	end
@@ -1437,10 +1511,6 @@ do
 	Internal.noWalk = setNoWalk
 	table.insert(cleanups, function() noWalk.enabled = false; restoreNoWalk() end)
 	if Flags.noWalk == true then setNoWalk(true) end
-
-	-- Global is a native universe-chat tab, not RBXGeneral. Roblox does not
-	-- expose a supported send method to an ordinary loadstring for that tab.
-	-- Keep Global chat manual unless a verified executor-specific route is supplied.
 end
 
 local function moneyText(value) -- 1500 -> 1.5K, 2500000 -> 2.5M, 10000000000 -> 10B
@@ -8506,15 +8576,6 @@ do
 	addToggle(screen, "hideHud", "Hide game UI", false)
 end
 
-do
-	local chatSection = newSection(misc, "Global Chat", "Use the native in-game chat window", "chat", true)
-	local noteRow = newRow(chatSection, 76)
-	text(noteRow, "This menu does not send to Global automatically. Open the in-game chat, select Global, and type your message. RBXGeneral is not a verified Global-channel substitute.", 11, MIST, {
-		Position = UDim2.fromOffset(12, 8), Size = UDim2.new(1, -24, 1, -16),
-		TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top,
-	})
-end
-
 -- Server --------------------------------------------------------------------
 local serverStats, players, watching = nil, {}, nil
 local function drawPlayers()
@@ -8736,8 +8797,219 @@ function Internal.fpsCap(value)
 	if setfpscap and tonumber(value) then setfpscap(tonumber(value)) end
 end
 
-do -- No Texture, Anti Lag, Ultra Mode: всё возвращается при выключении
-	local KINDS = { "noTexture", "antiLag", "ultra" }
+do -- No Texture: workspace, replicated models and PlayerGui/viewport
+	local GRAY = Color3.fromRGB(128, 128, 128)
+	local saved, animationSaved, hooked = {}, {}, {}
+	local watchers, animationHooks = {}, {}
+	local roots, rootSet = {}, {}
+	local active, generation = false, 0
+
+	local function addRoot(object)
+		if object and not rootSet[object] then
+			rootSet[object] = true
+			table.insert(roots, object)
+		end
+	end
+	addRoot(workspace)
+	addRoot(ReplicatedStorage)
+	addRoot(root)
+	addRoot(LP:FindFirstChildOfClass("PlayerGui"))
+
+	local function set(object, property, value)
+		pcall(function()
+			local original = saved[object]
+			if not original then
+				original = { values = {}, seen = {} }
+				saved[object] = original
+			end
+			if not original.seen[property] then
+				original.seen[property] = true
+				original.values[property] = object[property]
+			end
+			object[property] = value
+		end)
+	end
+
+	local function applyTexture(object)
+		-- Include living models and brainrots: color/material changes are local
+		-- and every original value is restored when this mode is switched off.
+		if object:IsA("BasePart") then
+			set(object, "Color", GRAY)
+			set(object, "Material", Enum.Material.SmoothPlastic)
+			set(object, "Reflectance", 0)
+		end
+		if object:IsA("MeshPart") then
+			set(object, "TextureID", "")
+			if Content and Content.none then set(object, "TextureContent", Content.none) end
+		elseif object:IsA("SpecialMesh") then
+			set(object, "TextureId", "")
+			if Content and Content.none then set(object, "TextureContent", Content.none) end
+		elseif object:IsA("SurfaceAppearance") or object:IsA("Decal") or object:IsA("MaterialVariant") then
+			-- Detaching preserves the original parent for restoration.
+			set(object, "Parent", nil)
+			if object:IsA("Decal") then set(object, "Transparency", 1) end
+		end
+		if object:IsA("ParticleEmitter") or object:IsA("Trail") or object:IsA("Beam") then
+			set(object, "Texture", "")
+			if Content and Content.none then set(object, "TextureContent", Content.none) end
+		end
+		if object:IsA("GuiObject") then
+			-- This also covers images and models hosted by ViewportFrame in PlayerGui.
+			set(object, "BackgroundColor3", GRAY)
+			set(object, "BackgroundTransparency", 0)
+		end
+		if object:IsA("ImageLabel") or object:IsA("ImageButton") then
+			set(object, "Image", "")
+			set(object, "ImageTransparency", 1)
+			if Content and Content.none then set(object, "ImageContent", Content.none) end
+		elseif object:IsA("VideoFrame") then
+			set(object, "Video", "")
+			if Content and Content.none then set(object, "VideoContent", Content.none) end
+		elseif object:IsA("ViewportFrame") then
+			set(object, "Ambient", GRAY)
+			set(object, "LightColor", GRAY)
+		end
+	end
+
+	local function stopTrack(track)
+		if not active or not track then return end
+		if not animationSaved[track] then
+			local state = {}
+			for _, property in ipairs({
+				"Speed", "WeightTarget", "WeightCurrent", "TimePosition",
+				"Looped", "Priority", "IsPaused", "IsPlaying",
+			}) do
+				local ok, value = pcall(function() return track[property] end)
+				if ok then state[property] = value end
+			end
+			state.wasActive = state.IsPlaying == true or state.IsPaused == true
+				or (state.WeightCurrent or state.WeightTarget or 0) > 0
+			animationSaved[track] = state
+		end
+		pcall(function() track:Stop() end)
+	end
+
+	local function hookAnimations(object)
+		if not active or hooked[object] then return end
+		if not (object:IsA("Animator") or object:IsA("Humanoid") or object:IsA("AnimationController")) then return end
+		hooked[object] = true
+		local ok, connection = pcall(function()
+			return object.AnimationPlayed:Connect(stopTrack)
+		end)
+		if ok and connection then table.insert(animationHooks, connection) end
+		local tracksOk, tracks = pcall(function() return object:GetPlayingAnimationTracks() end)
+		if tracksOk then
+			for _, track in ipairs(tracks or {}) do stopTrack(track) end
+		end
+	end
+
+	local function process(object)
+		pcall(function()
+			applyTexture(object)
+			hookAnimations(object)
+			if object:IsA("AnimationTrack") then stopTrack(object) end
+		end)
+	end
+
+	local function restoreAnimations()
+		for _, connection in ipairs(animationHooks) do
+			pcall(function() connection:Disconnect() end)
+		end
+		animationHooks = {}
+		hooked = {}
+		for track, state in pairs(animationSaved) do
+			pcall(function()
+				if state.Looped ~= nil then track.Looped = state.Looped end
+				if state.Priority ~= nil then track.Priority = state.Priority end
+				if state.wasActive then
+					local weight = state.WeightTarget
+					if weight == nil or weight == 0 then weight = state.WeightCurrent or 1 end
+					track:Play(0, weight, state.Speed or 1)
+					if state.TimePosition ~= nil then track.TimePosition = state.TimePosition end
+					if state.IsPaused == true then track:Pause() end
+				end
+			end)
+		end
+		animationSaved = {}
+	end
+
+	local function restore()
+		for object, original in pairs(saved) do
+			for property in pairs(original.seen) do
+				local value = original.values[property]
+				pcall(function() object[property] = value end)
+			end
+		end
+		saved = {}
+		restoreAnimations()
+		for _, connection in pairs(watchers) do
+			pcall(function() connection:Disconnect() end)
+		end
+		watchers = {}
+	end
+
+	local function scan(mine)
+		local count = 0
+		for _, rootObject in ipairs(roots) do
+			if generation ~= mine then return end
+			local ok, descendants = pcall(function() return rootObject:GetDescendants() end)
+			if ok then
+				process(rootObject)
+				for _, object in ipairs(descendants) do
+					if generation ~= mine then return end
+					count = count + 1
+					process(object)
+					if count % 400 == 0 then task.wait() end
+				end
+			end
+		end
+	end
+
+	local function refreshWatchers()
+		if not active then
+			for _, connection in pairs(watchers) do
+				pcall(function() connection:Disconnect() end)
+			end
+			watchers = {}
+			return
+		end
+		for _, rootObject in ipairs(roots) do
+			if not watchers[rootObject] then
+				local ok, connection = pcall(function()
+					return rootObject.DescendantAdded:Connect(function(object)
+						task.defer(function()
+							if active then process(object) end
+						end)
+					end)
+				end)
+				if ok and connection then watchers[rootObject] = connection end
+			end
+		end
+	end
+
+	local function setEnabled(on)
+		on = on == true
+		if active == on then return end
+		active = on
+		generation = generation + 1
+		if on then
+			refreshWatchers()
+			local mine = generation
+			task.spawn(function() scan(mine) end)
+		else
+			restore()
+		end
+	end
+
+	local function update()
+		setEnabled(Flags.ultra == true or Flags.noTexture == true)
+	end
+	Internal.noTexture = update
+	table.insert(cleanups, function() setEnabled(false) end)
+end
+
+do -- Anti Lag, Ultra Mode: всё возвращается при выключении
+	local KINDS = { "antiLag", "ultra" }
 	local saved, active, generation, watcher = {}, {}, {}, nil
 	for _, kind in ipairs(KINDS) do saved[kind] = {} end
 
@@ -8750,30 +9022,7 @@ do -- No Texture, Anti Lag, Ultra Mode: всё возвращается при �
 			object[property] = value
 		end)
 	end
-	local function living(object) -- персонажей и брейнротов не трогаем
-		local model = object:FindFirstAncestorOfClass("Model")
-		while model do
-			if model:FindFirstChildOfClass("Humanoid") or model:FindFirstChildOfClass("AnimationController") then return true end
-			model = model:FindFirstAncestorOfClass("Model")
-		end
-		return false
-	end
 	local apply = {
-		noTexture = function(object)
-			if object:IsA("MeshPart") and not living(object) then
-				set("noTexture", object, "TextureID", "")
-				set("noTexture", object, "Material", Enum.Material.SmoothPlastic)
-			elseif object:IsA("SpecialMesh") and not living(object) then
-				set("noTexture", object, "TextureId", "")
-			elseif object:IsA("SurfaceAppearance") and not living(object) then
-				set("noTexture", object, "Parent", nil)
-			elseif object:IsA("Decal") then -- Texture тоже Decal
-				if not living(object) then set("noTexture", object, "Transparency", 1) end
-			elseif object:IsA("BasePart") and not living(object) then
-				set("noTexture", object, "Material", Enum.Material.SmoothPlastic)
-				set("noTexture", object, "Reflectance", 0)
-			end
-		end,
 		antiLag = function(object)
 			if object:IsA("ParticleEmitter") or object:IsA("Trail") or object:IsA("Smoke")
 				or object:IsA("Fire") or object:IsA("Sparkles") then
@@ -8829,7 +9078,7 @@ do -- No Texture, Anti Lag, Ultra Mode: всё возвращается при �
 	end
 	local function update()
 		local ultra = Flags.ultra == true
-		switch("noTexture", ultra or Flags.noTexture == true)
+		Internal.noTexture()
 		switch("antiLag", ultra or Flags.antiLag == true)
 		switch("ultra", ultra)
 		Internal.fpsBoost(ultra or Flags.boostSwitch == true)
@@ -8852,7 +9101,7 @@ do -- No Texture, Anti Lag, Ultra Mode: всё возвращается при �
 			end
 		end
 	end
-	Internal.noTexture, Internal.antiLag, Internal.ultra = update, update, update
+	Internal.antiLag, Internal.ultra = update, update
 	Internal.boostSwitch = function()
 		update()
 	end
