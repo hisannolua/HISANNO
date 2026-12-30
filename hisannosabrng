@@ -1009,6 +1009,7 @@ do
 	-- Custom sniper sounds and reusable sound controls.
 	local DEFAULT_SNIPER_SOUND_ID = "99278985381737"
 	local sniperSoundObject
+	local soundGeneration = 0
 
 	local function normalizeSoundAsset(value)
 		local id = tostring(value or ""):gsub("%s+", "")
@@ -1019,35 +1020,86 @@ do
 		return nil
 	end
 
-	local function playSniperSound(rarity)
-		if Flags.sniperSound == false then return end
-		local specific = rarity and Flags["sniperSound" .. rarity .. "Id"] or nil
-		local id = normalizeSoundAsset(specific)
-			or normalizeSoundAsset(Flags.sniperSoundId)
-			or normalizeSoundAsset(DEFAULT_SNIPER_SOUND_ID)
-		if not id then return end
-		task.spawn(function()
-			local ok, err = pcall(function()
-				if not sniperSoundObject or not sniperSoundObject.Parent then
-					sniperSoundObject = new("Sound", { Parent = gui })
-				end
-				local sound = sniperSoundObject
-				if sound.Playing then sound:Stop() end
-				sound.SoundId = id
-				sound.Volume = 1
-				sound:Play()
-			end)
-			if not ok then toast("Could not play sniper sound: " .. tostring(err), true) end
-		end)
-	end
-	Internal.playSniperSound = playSniperSound
-	table.insert(cleanups, function()
+	local function stopSniperSound()
+		soundGeneration = soundGeneration + 1
 		if sniperSoundObject then
 			pcall(function() sniperSoundObject:Stop() end)
 			pcall(function() sniperSoundObject:Destroy() end)
 			sniperSoundObject = nil
 		end
-	end)
+	end
+	Internal.sniperSound = function(on)
+		if on == false then stopSniperSound() end
+	end
+
+	local function playSniperSound(rarity)
+		if Flags.sniperSound == false then
+			stopSniperSound()
+			return
+		end
+		local specific = rarity and Flags["sniperSound" .. rarity .. "Id"] or nil
+		local id = normalizeSoundAsset(specific)
+			or normalizeSoundAsset(Flags.sniperSoundId)
+			or normalizeSoundAsset(DEFAULT_SNIPER_SOUND_ID)
+		if not id then return end
+		soundGeneration = soundGeneration + 1
+		local generation = soundGeneration
+		task.spawn(function()
+			if generation ~= soundGeneration then return end
+			if sniperSoundObject then
+				pcall(function() sniperSoundObject:Stop() end)
+				pcall(function() sniperSoundObject:Destroy() end)
+				sniperSoundObject = nil
+			end
+			local sound
+			local ok, err = pcall(function()
+				sound = new("Sound", {
+					SoundId = id, Volume = 1, Looped = false,
+					Parent = game:GetService("SoundService"),
+				})
+				sniperSoundObject = sound
+				-- Preload the Sound instance, then start it on the client.
+				local contentProvider = game:GetService("ContentProvider")
+				if contentProvider and contentProvider.PreloadAsync then
+					local preloadOk, preloadErr = pcall(function()
+						contentProvider:PreloadAsync({ sound })
+					end)
+					if not preloadOk then print("[HISANNO] sound preload:", preloadErr) end
+				end
+				-- A newer find may have replaced this sound while loading.
+				if generation ~= soundGeneration then return end
+				local loadOk, loaded = true, nil
+				for _ = 1, 100 do
+					if generation ~= soundGeneration then return end
+					loadOk, loaded = pcall(function() return sound.IsLoaded end)
+					if not loadOk or loaded ~= false then break end
+					task.wait(0.05)
+				end
+				if generation ~= soundGeneration then return end
+				if loadOk and loaded == false then error("Sound did not finish loading") end
+				sound:Play()
+			end)
+			-- Always clean up a stale sound, including after a preload error.
+			if generation ~= soundGeneration then
+				if sniperSoundObject == sound then sniperSoundObject = nil end
+				if sound then
+					pcall(function() sound:Stop() end)
+					pcall(function() sound:Destroy() end)
+				end
+				return
+			end
+			if not ok then
+				if sniperSoundObject == sound then sniperSoundObject = nil end
+				if sound then
+					pcall(function() sound:Stop() end)
+					pcall(function() sound:Destroy() end)
+				end
+				toast("Could not play sniper sound: " .. tostring(err), true)
+			end
+		end)
+	end
+	Internal.playSniperSound = playSniperSound
+	table.insert(cleanups, stopSniperSound)
 
 	local function addSoundIdRow(section, id, title, default, optional)
 		default = default or ""
@@ -1202,113 +1254,193 @@ do
 	Internal.findHistorySave = setHistoryEnabled
 	loadHistory()
 
-	-- No Walk: save and restore each Humanoid's movement values.
-	local noWalk = { enabled = false, saved = {} }
-	local function restoreNoWalk()
-		for humanoid, original in pairs(noWalk.saved) do
-			for property, value in pairs(original) do
-				pcall(function() humanoid[property] = value end)
+	-- No Walk / No Jump: suppress locomotion tracks without changing movement.
+	local noWalk = { enabled = false, characters = {}, waiting = {} }
+	local movementStates = {}
+	for _, stateName in ipairs({ "Running", "Jumping", "FallingDown", "Swimming", "Climbing" }) do
+		local ok, stateType = pcall(function() return Enum.HumanoidStateType[stateName] end)
+		if ok and stateType ~= nil then movementStates[stateType] = true end
+	end
+	local movementNames = {
+		walk = true, walking = true, walkanim = true, walkanimation = true,
+		run = true, running = true, runanim = true, runanimation = true,
+		jump = true, jumping = true, jumpanim = true, jumpanimation = true,
+		fall = true, falling = true, fallanim = true, fallanimation = true,
+		swim = true, swimming = true, swimanim = true, swimanimation = true,
+		climb = true, climbing = true, climbanim = true, climbanimation = true,
+	}
+	local function normalizedName(value)
+		local normalized = string.lower(tostring(value or "")):gsub("[^a-z0-9]", "")
+		return normalized
+	end
+	local function isMovementAnimation(track, humanoid, animate)
+		local ok, result = pcall(function()
+			local animation = track and track.Animation
+			local priority = track and track.Priority
+			local defaultAnimation = false
+			if animation and animate then
+				local descendantOk, descendant = pcall(function()
+					return animation:IsDescendantOf(animate)
+				end)
+				defaultAnimation = descendantOk and descendant == true
+			end
+			local names = {}
+			local function addName(value)
+				if value ~= nil then names[#names + 1] = value end
+			end
+			addName(track and track.Name)
+			addName(animation and animation.Name)
+			if animation and animation.Parent then
+				addName(animation.Parent.Name)
+				if animation.Parent.Parent then addName(animation.Parent.Parent.Name) end
+			end
+			local core = priority == Enum.AnimationPriority.Core
+			local hasUsefulName = false
+			for _, value in ipairs(names) do
+				local normalized = normalizedName(value)
+				if normalized ~= "" and normalized ~= "animate" and normalized ~= "animation" then
+					hasUsefulName = true
+				end
+				if movementNames[normalized] then
+					return true
+				end
+			end
+			-- Only use the state fallback for otherwise unnamed default tracks.
+			-- This avoids suppressing idle or tool animations just because they are Core.
+			local state = humanoid:GetState()
+			return core and defaultAnimation and not hasUsefulName and movementStates[state] == true
+		end)
+		return ok and result == true
+	end
+	local function stopTrack(track, state)
+		if not state.stopped[track] then
+			local trackOk, saved = pcall(function()
+				return {
+					playing = track.IsPlaying == true,
+					speed = track.Speed or 1,
+					weight = track.WeightTarget or track.WeightCurrent or 1,
+					timePosition = track.TimePosition or 0,
+				}
+			end)
+			if not trackOk then return end
+			local stateOk, savedState = pcall(function() return state.humanoid:GetState() end)
+			if not stateOk then return end
+			saved.state = savedState
+			state.stopped[track] = saved
+		end
+		-- Stop even a fading track returned by GetPlayingAnimationTracks.
+		-- AnimationPlayed reports an already-stopped track during Stop, so never
+		-- invent a playing state merely because this is a newly played track.
+		pcall(function() track:Stop(0) end)
+	end
+	local function stopCurrent(state)
+		local ok, tracks = pcall(function() return state.animator:GetPlayingAnimationTracks() end)
+		if not ok then return end
+		for _, track in ipairs(tracks or {}) do
+			if isMovementAnimation(track, state.humanoid, state.animate) then
+				stopTrack(track, state)
 			end
 		end
-		noWalk.saved = {}
 	end
-	local function applyNoWalk(humanoid)
-		if not noWalk.enabled or not humanoid or noWalk.saved[humanoid] then return end
-		local original = {}
-		for _, property in ipairs({ "WalkSpeed", "JumpPower", "JumpHeight" }) do
-			local ok, value = pcall(function() return humanoid[property] end)
-			if ok and value ~= nil then original[property] = value end
+	local function applyNoWalk(character)
+		if not noWalk.enabled or not character or noWalk.characters[character] then return end
+		local humanoid = character:FindFirstChildOfClass("Humanoid")
+		local animator = humanoid and humanoid:FindFirstChildOfClass("Animator")
+		if not animator then
+			-- CharacterAdded can fire before the default Animator is replicated.
+			if noWalk.waiting[character] then return end
+			noWalk.waiting[character] = true
+			task.spawn(function()
+				local waitingHumanoid = character:WaitForChild("Humanoid", 5)
+				local waitingAnimator = waitingHumanoid and waitingHumanoid:WaitForChild("Animator", 5)
+				noWalk.waiting[character] = nil
+				if waitingAnimator and noWalk.enabled and LP.Character == character then
+					applyNoWalk(character)
+				end
+			end)
+			return
 		end
-		noWalk.saved[humanoid] = original
-		for property in pairs(original) do
-			pcall(function() humanoid[property] = 0 end)
+		local state = {
+			humanoid = humanoid, animator = animator,
+			animate = character:FindFirstChild("Animate"), stopped = {},
+		}
+		noWalk.characters[character] = state
+		state.playedConnection = animator.AnimationPlayed:Connect(function(track)
+			if noWalk.enabled and noWalk.characters[character] == state
+				and isMovementAnimation(track, humanoid, state.animate) then
+				stopTrack(track, state)
+			end
+		end)
+		state.stateConnection = humanoid.StateChanged:Connect(function()
+			if noWalk.enabled and noWalk.characters[character] == state then stopCurrent(state) end
+		end)
+		stopCurrent(state)
+		-- AnimationPlayed handles normal playback; this catches restarted core tracks.
+		task.spawn(function()
+			while noWalk.enabled and noWalk.characters[character] == state do
+				task.wait(0.1)
+				if noWalk.enabled and noWalk.characters[character] == state then stopCurrent(state) end
+			end
+		end)
+	end
+	local function resumeTrack(track, saved, currentState, stateOk)
+		if not stateOk then return false end
+		local trackOk, currentTrack = pcall(function()
+			return { animation = track.Animation, playing = track.IsPlaying == true }
+		end)
+		if not trackOk or not currentTrack.animation or currentTrack.playing then return false end
+		-- Compare the saved humanoid state and track state before resuming.
+		-- A track from an old state must not replay after the character changes state.
+		if not saved.playing or saved.state ~= currentState then return false end
+		local playOk = pcall(function()
+			track.TimePosition = saved.timePosition
+			track:Play(0, saved.weight or 1, saved.speed)
+		end)
+		return playOk
+	end
+	local function restoreNoWalk()
+		for _, state in pairs(noWalk.characters) do
+			if state.playedConnection then pcall(function() state.playedConnection:Disconnect() end) end
+			if state.stateConnection then pcall(function() state.stateConnection:Disconnect() end) end
+			local stateOk, currentState = pcall(function() return state.humanoid:GetState() end)
+			local canResume = stateOk and movementStates[currentState] == true
+			for track, saved in pairs(state.stopped) do
+				if canResume then resumeTrack(track, saved, currentState, stateOk) end
+			end
 		end
+		noWalk.characters = {}
+		noWalk.waiting = {}
+	end
+	local function removeNoWalk(character)
+		noWalk.waiting[character] = nil
+		local state = noWalk.characters[character]
+		if not state then return end
+		noWalk.characters[character] = nil
+		if state.playedConnection then pcall(function() state.playedConnection:Disconnect() end) end
+		if state.stateConnection then pcall(function() state.stateConnection:Disconnect() end) end
+		-- A removed character must not retain AnimationTracks indefinitely.
+		table.clear(state.stopped)
 	end
 	local function setNoWalk(on)
 		on = on == true
-		if noWalk.enabled == on then return end
-		noWalk.enabled = on
-		if on then
-			local character = LP.Character
-			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-			if humanoid then applyNoWalk(humanoid) end
-		else
-			restoreNoWalk()
+		if noWalk.enabled == on then
+			if on then applyNoWalk(LP.Character) end
+			return
 		end
+		noWalk.enabled = on
+		if on then applyNoWalk(LP.Character) else restoreNoWalk() end
 	end
 	connect(LP.CharacterAdded, function(character)
-		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		if humanoid then applyNoWalk(humanoid) end
+		if noWalk.enabled then applyNoWalk(character) end
 	end)
+	connect(LP.CharacterRemoving, removeNoWalk)
 	Internal.noWalk = setNoWalk
 	table.insert(cleanups, function() noWalk.enabled = false; restoreNoWalk() end)
 	if Flags.noWalk == true then setNoWalk(true) end
 
-	-- Repeating Global Chat messages through the game's existing RBXGeneral channel.
-	local autoChat = { enabled = false, generation = 0, warned = false, delay = nil }
-	local function sendGlobalChat(message)
-		message = tostring(message or ""):match("^%s*(.-)%s*$")
-		if message == "" then return false end
-		if #message > 250 then
-			toast("Global chat message is too long (250 characters max)", true)
-			return false
-		end
-		local ok, err = pcall(function()
-			local channels = TextChatService.TextChannels
-			local general = channels and channels.RBXGeneral
-			if not general then error("RBXGeneral is unavailable") end
-			general:SendAsync(message)
-		end)
-		if not ok then
-			if not autoChat.warned then toast("Global chat is unavailable: " .. tostring(err), true) end
-			autoChat.warned = true
-			return false
-		end
-		autoChat.warned = false
-		return true
-	end
-	local function currentChatDelay()
-		return math.clamp(math.floor(tonumber(Flags.globalChatDelay) or 10), 1, 300)
-	end
-	local function startAutoChat()
-		autoChat.delay = currentChatDelay()
-		autoChat.generation = autoChat.generation + 1
-		local generation = autoChat.generation
-		task.spawn(function()
-			while autoChat.enabled and generation == autoChat.generation do
-				local delay = currentChatDelay()
-				autoChat.delay = delay
-				task.wait(delay)
-				if not autoChat.enabled or generation ~= autoChat.generation then break end
-				local message = tostring(Flags.globalChatMessage or "")
-				if message:match("^%s*$") then
-					if not autoChat.warned then
-						toast("Enter a message in Misc > Global Chat Auto Send", true)
-						autoChat.warned = true
-					end
-				else
-					sendGlobalChat(message)
-				end
-			end
-		end)
-	end
-	local function setAutoGlobalChat(on)
-		on = on == true
-		if autoChat.enabled == on then return end
-		autoChat.enabled = on
-		autoChat.generation = autoChat.generation + 1
-		autoChat.warned = false
-		if on then startAutoChat() end
-	end
-	Internal.autoGlobalChat = setAutoGlobalChat
-	Internal.globalChatSendNow = sendGlobalChat
-	Internal.globalChatDelay = function()
-		if autoChat.enabled and autoChat.delay ~= currentChatDelay() then startAutoChat() end
-	end
-	table.insert(cleanups, function()
-		autoChat.enabled = false
-		autoChat.generation = autoChat.generation + 1
-	end)
+	-- Global is a native universe-chat tab, not RBXGeneral. Roblox does not
+	-- expose a supported send method to an ordinary loadstring for that tab.
+	-- Keep Global chat manual unless a verified executor-specific route is supplied.
 end
 
 local function moneyText(value) -- 1500 -> 1.5K, 2500000 -> 2.5M, 10000000000 -> 10B
@@ -7948,20 +8080,31 @@ do -- всё в одном блоке, чтобы не копить локаль
 
 	-- 3D модель брейнрота, если она есть в ReplicatedStorage
 	local models = {}
-	local function drawModel(holder, name)
-		if models[name] == nil then
-			models[name] = false
-			for _, object in ipairs(ReplicatedStorage:GetDescendants()) do
-				if object.Name == name and object:IsA("Model") then
-					models[name] = object
-					break
-				end
+	local function findBrainrotModel(name)
+		local cached = models[name]
+		if cached then
+			local ok, parent = pcall(function() return cached.Parent end)
+			if ok and parent then return cached end
+			models[name] = nil
+		end
+		for _, object in ipairs(ReplicatedStorage:GetDescendants()) do
+			if object.Name == name and object:IsA("Model") then
+				models[name] = object
+				return object
 			end
 		end
-		if not models[name] then return false end
-		return (pcall(function()
-			local view = new("ViewportFrame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Ambient = rgb(200, 200, 212), LightColor = WHITE })
-			local clone = models[name]:Clone()
+		-- Do not cache a miss: history can load before the game replicates models.
+		models[name] = nil
+		return nil
+	end
+	local function drawModel(holder, name, sourceModel)
+		local model = sourceModel or findBrainrotModel(name)
+		if sourceModel then models[name] = sourceModel end
+		if not model then return false end
+		local view
+		local ok, result = pcall(function()
+			view = new("ViewportFrame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Ambient = rgb(200, 200, 212), LightColor = WHITE })
+			local clone = model:Clone()
 			for _, object in ipairs(clone:GetDescendants()) do
 				if object:IsA("LuaSourceContainer") or object:IsA("Sound") then object:Destroy() end
 			end
@@ -7969,10 +8112,52 @@ do -- всё в одном блоке, чтобы не копить локаль
 			local camera = new("Camera", { FieldOfView = 40, Parent = view })
 			view.CurrentCamera = camera
 			local pivot, size = clone:GetBoundingBox()
-			local distance = math.max(size.X, size.Y, size.Z) * 1.6
+			local distance = math.max(size.X, size.Y, size.Z, 0.1) * 1.6
 			camera.CFrame = CFrame.new(pivot.Position + pivot.LookVector * distance + Vector3.new(0, size.Y * 0.2, 0), pivot.Position)
 			view.Parent = holder
-		end))
+			return view
+		end)
+		if not ok and view then pcall(function() view:Destroy() end) end
+		return ok and result or false
+	end
+	local function retryHistoryModel(holder, name, fallback)
+		local connection, finished, retryQueued
+		local function finish()
+			if finished then return end
+			finished = true
+			if connection then pcall(function() connection:Disconnect() end) end
+		end
+		local function tryDraw(sourceModel)
+			if finished then return end
+			if not holder.Parent then finish(); return end
+			if drawModel(holder, name, sourceModel) then
+				if fallback and fallback.Parent then pcall(function() fallback:Destroy() end) end
+				finish()
+			end
+		end
+		if ReplicatedStorage.DescendantAdded then
+			connection = ReplicatedStorage.DescendantAdded:Connect(function(object)
+				if finished or not object:IsA("Model") or object.Name ~= name or retryQueued then return end
+				retryQueued = true
+				-- Wait for the model's parts to replicate before cloning it.
+				task.delay(0.1, function()
+					retryQueued = false
+					tryDraw(object)
+				end)
+			end)
+		end
+		-- The rescan closes the gap between the first lookup and Connect.
+		tryDraw()
+		task.spawn(function()
+			-- Events handle normal replication; sparse scans cover races and
+			-- incomplete models without repeatedly walking the whole service.
+			for _, delay in ipairs({ 0.25, 0.75, 2, 5, 10, 15 }) do
+				if finished or not holder.Parent then finish(); return end
+				task.wait(delay)
+				tryDraw()
+			end
+			finish()
+		end)
 	end
 
 	-- история находок (свежие сверху)
@@ -8065,10 +8250,9 @@ do -- всё в одном блоке, чтобы не копить локаль
 		text(object, "Lasts " .. duration .. " s, until " .. os.date("%H:%M:%S", math.floor(expires)), 10, MIST, { Position = UDim2.fromOffset(82, 90), Size = UDim2.new(1, -182, 0, 13) })
 
 		local holder = frame(object, 10, { Position = UDim2.new(1, -92, 0, 8), Size = UDim2.fromOffset(84, 66), BackgroundColor3 = WHITE, BackgroundTransparency = 0.95 })
-		if fromHistory then
-			icon(holder, "sniper", 30, 27, 18, color)
-		elseif not drawModel(holder, name) then
-			icon(holder, "sniper", 30, 27, 18, color)
+		if not drawModel(holder, name) then
+			local fallback = icon(holder, "sniper", 30, 27, 18, color)
+			if fromHistory then retryHistoryModel(holder, name, fallback) end
 		end
 		local left = text(object, "", 13, WHITE, { Position = UDim2.new(1, -92, 0, 76), Size = UDim2.fromOffset(84, 16), TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold })
 		text(object, "found " .. os.date("%H:%M:%S"), 9, MIST, { Position = UDim2.new(1, -96, 0, 93), Size = UDim2.fromOffset(92, 12), TextXAlignment = Enum.TextXAlignment.Center })
@@ -8173,6 +8357,12 @@ do -- всё в одном блоке, чтобы не копить локаль
 	Internal.addSoundIdRow(setup, "sniperSoundOGId", "OG sound Asset ID (optional)", "", true)
 	Internal.addSoundIdRow(setup, "sniperSoundCelestialId", "Celestial sound Asset ID (optional)", "", true)
 	Internal.addSoundIdRow(setup, "sniperSoundOmegaId", "Omega sound Asset ID (optional)", "", true)
+	local historyHeader = newRow(setup, 30)
+	text(historyHeader, "Find History", 12, WHITE, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -24, 1, 0), Font = Enum.Font.GothamBold })
+	addToggle(setup, "findHistorySave", "Save find history", true, true)
+	addAction(setup, "Clear saved finds", "Clear", function()
+		if Internal.clearFindHistory then Internal.clearFindHistory() end
+	end)
 	addToggle(setup, "sniperAll", "Show all Live Board entries", false, true)
 	local line = newRow(setup, 40)
 	local input = textBox(line, "Custom brainrot name", { Position = UDim2.fromOffset(6, 5), Size = UDim2.new(1, -136, 0, 30) })
@@ -8317,37 +8507,12 @@ do
 end
 
 do
-	local historySection = newSection(misc, "Find History", "Saved finds survive rejoin", "clock", true)
-	addToggle(historySection, "findHistorySave", "Save find history", true, true)
-	addAction(historySection, "Clear saved finds", "Clear", function()
-		if Internal.clearFindHistory then Internal.clearFindHistory() end
-	end)
-
-	local chatSection = newSection(misc, "Global Chat Auto Send", "Repeat a message on a timer", "chat", true)
-	Defaults.globalChatMessage = ""
-	addToggle(chatSection, "autoGlobalChat", "Auto send to Global Chat", false)
-	local messageRow = newRow(chatSection, 40)
-	text(messageRow, "Message", 12, WHITE, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(0, 90, 1, 0), Font = Enum.Font.GothamBold })
-	local messageInput = textBox(messageRow, "Message to send", { Position = UDim2.fromOffset(106, 5), Size = UDim2.new(1, -114, 0, 30) })
-	messageInput.Text = tostring(Flags.globalChatMessage or "")
-	local function setMessage()
-		Flags.globalChatMessage = messageInput.Text
-		save()
-	end
-	Controls.globalChatMessage = function(value)
-		messageInput.Text = tostring(value or "")
-		Flags.globalChatMessage = messageInput.Text
-	end
-	connect(messageInput.FocusLost, setMessage)
-	addSlider(chatSection, "globalChatDelay", "Delay (seconds)", 1, 300, 10, function(value) return value .. " s" end)
-	addAction(chatSection, "Send once", "Send", function()
-		setMessage()
-		if Flags.globalChatMessage:match("^%s*$") then
-			toast("Enter a message first", true)
-		else
-			Internal.globalChatSendNow(Flags.globalChatMessage)
-		end
-	end)
+	local chatSection = newSection(misc, "Global Chat", "Use the native in-game chat window", "chat", true)
+	local noteRow = newRow(chatSection, 76)
+	text(noteRow, "This menu does not send to Global automatically. Open the in-game chat, select Global, and type your message. RBXGeneral is not a verified Global-channel substitute.", 11, MIST, {
+		Position = UDim2.fromOffset(12, 8), Size = UDim2.new(1, -24, 1, -16),
+		TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top,
+	})
 end
 
 -- Server --------------------------------------------------------------------
@@ -8763,7 +8928,7 @@ do
 	paint(drawConfigs)
 
 	local speed = newSection(misc, "Performance", "Graphics, FPS and movement", "bolt", true)
-	addToggle(speed, "noWalk", "No Walk (walk & jump)", false)
+	addToggle(speed, "noWalk", "No Walk / Jump Animations", false)
 	addToggle(speed, "ultra", "Ultra Mode (everything)", false)
 	addToggle(speed, "noTexture", "No Texture", false)
 	addToggle(speed, "boostSwitch", "FPS Boost", false)
