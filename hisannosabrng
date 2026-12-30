@@ -393,6 +393,14 @@ pcall(function() root = gethui and gethui() end)
 root = root or LP:WaitForChild("PlayerGui")
 local old = root:FindFirstChild("HISANNO_Menu")
 if old then old:Destroy() end
+-- A previous script run can leave its predictor behind even when the main
+-- menu was closed. Keep exactly one predictor GUI so its recommendation is
+-- not rendered by several stale windows.
+for _, object in ipairs(root:GetChildren()) do
+	if object:IsA("ScreenGui") and object.Name == "HISANNO_DicePredictor" then
+		object:Destroy()
+	end
+end
 
 local W, H = 624, 384
 local gui = new("ScreenGui", {
@@ -8603,12 +8611,12 @@ do
 	local COLOR_SET = {}
 	for _, name in ipairs(COLORS) do COLOR_SET[name] = true end
 	local MAX_HISTORY, VISIBLE_HISTORY = 40, 5
-	local PANEL_WIDTH, PANEL_HEIGHT, DETAILS_HEIGHT, COLLAPSED_HEIGHT = 300, 250, 420, 52
+	local PANEL_WIDTH, PANEL_HEIGHT, DETAILS_HEIGHT, COLLAPSED_HEIGHT = 300, 264, 450, 52
 	local enabled, collapsed, detailsVisible = false, false, false
 	local predictorGui, predictorWindow, predictorBody, predictorScale, historyContent
 	local actionCard, detailsButton, detailsLabel
 	local statusLabel, recommendationLabel, currentLabel, collapseLabel
-	local colorLabels, historyRows = {}, {}
+	local colorLabels, colorIcons, historyRows = {}, {}, {}
 	local staticContentHeight = 0
 	local uiConnections = {}
 	local stateConnection, retryGeneration = nil, 0
@@ -8779,7 +8787,7 @@ do
 		predictorGui, predictorWindow, predictorBody, predictorScale, historyContent = nil, nil, nil, nil, nil
 		actionCard, detailsButton, detailsLabel = nil, nil, nil
 		statusLabel, recommendationLabel, currentLabel, collapseLabel = nil, nil, nil, nil
-		colorLabels, historyRows = {}, {}
+		colorLabels, colorIcons, historyRows = {}, {}, {}
 		currentState = nil
 		detailsVisible = false
 		staticContentHeight = 0
@@ -8818,8 +8826,9 @@ do
 		local picked = side and type(currentState.Picked) == "table" and currentState.Picked[side] or nil
 		local pickedName = colorName(picked)
 		local suggestion = recommendation(stats)
+		local noDataSuggestion = suggestion == "No data — pick any color" or suggestion == "No wins yet — pick any color"
 		local suggestionText, suggestionColor
-		if suggestion == "No data — pick any color" or suggestion == "No wins yet — pick any color" then
+		if noDataSuggestion then
 			suggestionText, suggestionColor = "ВЫБОР ЗА ТОБОЙ", theme.a
 		else
 			local prettySuggestion = suggestion:gsub(", ", " / ")
@@ -8827,32 +8836,56 @@ do
 			local first = suggestion:match("^([^,]+)") or suggestion
 			suggestionColor = COLOR_RGB[first] or theme.a
 		end
+		local suggestedColors = {}
+		if not noDataSuggestion then
+			for candidate in suggestion:gmatch("[^,]+") do
+				candidate = candidate:match("^%s*(.-)%s*$")
+				if colorName(candidate) then suggestedColors[candidate] = true end
+			end
+		end
 
 		-- The main card answers only two questions: when to act and which color.
 		if phase == "Color" then
 			statusLabel.TextColor3 = theme.a
-			recommendationLabel.TextSize = 22
+			recommendationLabel.TextSize = 20
 			if pickedName then
 				statusLabel.Text = "ПИК ВЫБРАН"
 				recommendationLabel.Text = pickedName:upper()
 				recommendationLabel.TextColor3 = COLOR_RGB[pickedName] or WHITE
-				currentLabel.Text = "Можно наблюдать за раундом"
+				currentLabel.Text = "Жди начала раунда"
 			else
 				statusLabel.Text = "СЕЙЧАС ВЫБЕРИ ЦВЕТ"
 				recommendationLabel.Text = suggestionText
 				recommendationLabel.TextColor3 = suggestionColor
-				currentLabel.Text = "Твой пик ещё не выбран"
+				currentLabel.Text = noDataSuggestion and "Нет данных — выбор за тобой" or "Выбери один из подсвеченных"
 			end
 		elseif phase == "Rolling" then
-			statusLabel.Text, statusLabel.TextColor3 = "СЕЙЧАС ИДЁТ РАУНД", WHITE
-			recommendationLabel.Text, recommendationLabel.TextColor3 = "ПОКА НЕ ПИТАЙ", WHITE
+			statusLabel.Text, statusLabel.TextColor3 = "РАУНД ИДЁТ", WHITE
+			recommendationLabel.Text, recommendationLabel.TextColor3 = "ПОДОЖДИ", WHITE
 			recommendationLabel.TextSize = 16
 			currentLabel.Text = pickedName and ("Твой пик: " .. pickedName) or "Жди следующего выбора"
 		else
 			statusLabel.Text, statusLabel.TextColor3 = "ОЖИДАНИЕ ИГРЫ", MIST
-			recommendationLabel.Text, recommendationLabel.TextColor3 = "ЖДИ ВЫБОРА ЦВЕТА", MIST
+			recommendationLabel.Text, recommendationLabel.TextColor3 = "ЖДИ НАЧАЛА РАУНДА", MIST
 			recommendationLabel.TextSize = 16
-			currentLabel.Text = "Подсказка появится при выборе"
+			currentLabel.Text = "Подсказка появится при выборе цвета"
+		end
+
+		for _, color in ipairs(COLORS) do
+			local icon = colorIcons[color]
+			if icon then
+				local active = false
+				if phase == "Color" then
+					if pickedName then active = pickedName == color
+					else active = suggestedColors[color] == true end
+				elseif phase == "Rolling" then
+					active = pickedName == color
+				end
+				icon.object.BackgroundTransparency = active and 0.05 or 0.62
+				icon.ring.Transparency = active and 0.05 or 0.75
+				icon.ring.Thickness = active and 2 or 1
+				icon.label.TextColor3 = active and icon.foreground or WHITE
+			end
 		end
 
 		for _, name in ipairs(COLORS) do
@@ -8904,7 +8937,9 @@ do
 		scale = math.max(0.35, scale)
 		predictorScale.Scale = scale
 		predictorWindow.Size = UDim2.fromOffset(PANEL_WIDTH, height)
-		predictorBody.Visible = detailsVisible and not collapsed
+		local bodyHeight = detailsVisible and not collapsed and math.max(0, height - 272) or 0
+		predictorBody.Size = UDim2.new(1, -20, 0, bodyHeight)
+		predictorBody.Visible = bodyHeight > 0
 		actionCard.Visible = not collapsed
 		detailsButton.Visible = not collapsed
 		-- AnchorPoint is (0, 0), so the right edge stays on the screen after scaling.
@@ -8916,6 +8951,12 @@ do
 
 	local function ensureWindow()
 		if predictorWindow then return end
+		-- Also cover a GUI left by an interrupted earlier run.
+		for _, object in ipairs(root:GetChildren()) do
+			if object:IsA("ScreenGui") and object.Name == "HISANNO_DicePredictor" then
+				object:Destroy()
+			end
+		end
 		predictorGui = new("ScreenGui", {
 			Name = "HISANNO_DicePredictor", ResetOnSpawn = false, IgnoreGuiInset = true,
 			ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 1000, Parent = root,
@@ -8928,7 +8969,16 @@ do
 		stroke(predictorWindow, theme.a, 1, 0.45)
 		predictorScale = new("UIScale", { Scale = 1, Parent = predictorWindow })
 		local header = frame(predictorWindow, nil, { Size = UDim2.new(1, 0, 0, 48), BackgroundTransparency = 1, ZIndex = 2 })
-		text(header, "Dice Predictor", 12, WHITE, { Position = UDim2.fromOffset(12, 13), Size = UDim2.fromOffset(150, 20), Font = Enum.Font.GothamBlack })
+		local brand = frame(header, 8, {
+			Position = UDim2.fromOffset(10, 9), Size = UDim2.fromOffset(30, 30),
+			BackgroundColor3 = INK, ZIndex = 3,
+		})
+		stroke(brand, theme.a, 1, 0.35)
+		drawLogo(brand, 18)
+		text(header, "HISANNO DICE PREDICTER", 9, WHITE, {
+			Name = "PredictorTitle", Position = UDim2.fromOffset(48, 16), Size = UDim2.new(1, -132, 0, 18),
+			Font = Enum.Font.GothamBlack, TextTruncate = Enum.TextTruncate.None, ZIndex = 3,
+		})
 		local dragArea = hit(header, { Size = UDim2.new(1, -82, 0, 48), ZIndex = 1 })
 		local function headerButton(caption, x, callback)
 			local button = hit(header, { Position = UDim2.fromOffset(x, 12), Size = UDim2.fromOffset(24, 24), BackgroundColor3 = OFF, BackgroundTransparency = 0.15, ZIndex = 4 })
@@ -8956,27 +9006,47 @@ do
 
 		-- One prominent action card; statistics stay out of the way by default.
 		actionCard = frame(predictorWindow, 10, {
-			Name = "Action", Position = UDim2.fromOffset(10, 56), Size = UDim2.new(1, -20, 0, 142),
+			Name = "Action", Position = UDim2.fromOffset(10, 62), Size = UDim2.new(1, -20, 0, 154),
 			BackgroundColor3 = rgb(24, 24, 34), BackgroundTransparency = 0.04, ZIndex = 2,
 		})
-		stroke(actionCard, theme.a, 1, 0.25)
-		statusLabel = text(actionCard, "ОЖИДАНИЕ ИГРЫ", 10, MIST, {
-			Position = UDim2.fromOffset(10, 10), Size = UDim2.new(1, -20, 0, 14), Font = Enum.Font.GothamBold, ZIndex = 3,
+		gradient(actionCard, { Rotation = 90, Color = ColorSequence.new(rgb(30, 30, 42), rgb(11, 11, 16)) })
+		gradient(stroke(actionCard, WHITE, 1), {
+			Rotation = 90, Transparency = NumberSequence.new(0.68, 0.95),
 		})
-		recommendationLabel = text(actionCard, "ЖДИ ВЫБОРА ЦВЕТА", 16, WHITE, {
-			Position = UDim2.fromOffset(10, 31), Size = UDim2.new(1, -20, 0, 34),
+		statusLabel = text(actionCard, "ОЖИДАНИЕ ИГРЫ", 10, MIST, {
+			Name = "Status", Position = UDim2.fromOffset(10, 8), Size = UDim2.new(1, -20, 0, 13), Font = Enum.Font.GothamBold, ZIndex = 3,
+		})
+		recommendationLabel = text(actionCard, "ЖДИ НАЧАЛА РАУНДА", 16, WHITE, {
+			Name = "Recommendation", Position = UDim2.fromOffset(10, 25), Size = UDim2.new(1, -20, 0, 32),
 			Font = Enum.Font.GothamBlack, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 3,
 		})
-		currentLabel = text(actionCard, "Подсказка появится при выборе", 10, MIST, {
-			Position = UDim2.fromOffset(10, 73), Size = UDim2.new(1, -20, 0, 14), ZIndex = 3,
+		local iconRow = frame(actionCard, nil, {
+			Position = UDim2.fromOffset(10, 61), Size = UDim2.new(1, -20, 0, 30), BackgroundTransparency = 1, ZIndex = 3,
+		})
+		list(iconRow, 10, true)
+		for index, color in ipairs(COLORS) do
+			local foreground = (color == "Yellow" or color == "Orange" or color == "Green") and INK or WHITE
+			local holder = frame(iconRow, 0, {
+				Name = "ColorIcon_" .. color, LayoutOrder = index, Size = UDim2.fromOffset(30, 30),
+				BackgroundColor3 = COLOR_RGB[color], BackgroundTransparency = 0.62, ZIndex = 3,
+			})
+			local ring = stroke(holder, WHITE, 1, 0.75)
+			local label = text(holder, color:sub(1, 1), 10, foreground, {
+				Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center,
+				Font = Enum.Font.GothamBlack, ZIndex = 4,
+			})
+			colorIcons[color] = { object = holder, ring = ring, label = label, foreground = foreground }
+		end
+		currentLabel = text(actionCard, "Подсказка появится при выборе цвета", 9, MIST, {
+			Name = "Guidance", Position = UDim2.fromOffset(10, 96), Size = UDim2.new(1, -20, 0, 13), ZIndex = 3,
 		})
 		text(actionCard, "No 100% guarantee — local estimates only.", 8, rgb(255, 220, 70), {
-			Position = UDim2.fromOffset(10, 96), Size = UDim2.new(1, -20, 0, 32), TextWrapped = true,
+			Position = UDim2.fromOffset(10, 113), Size = UDim2.new(1, -20, 0, 30), TextWrapped = true,
 			TextTruncate = Enum.TextTruncate.None, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 3,
 		})
 
 		detailsButton = hit(predictorWindow, {
-			Name = "DetailsButton", Position = UDim2.fromOffset(10, 206), Size = UDim2.new(1, -20, 0, 28),
+			Name = "DetailsButton", Position = UDim2.fromOffset(10, 224), Size = UDim2.new(1, -20, 0, 30),
 			BackgroundColor3 = OFF, BackgroundTransparency = 0.15, ZIndex = 3,
 		})
 		corner(7).Parent = detailsButton
@@ -8990,7 +9060,7 @@ do
 		end)
 
 		predictorBody = new("ScrollingFrame", {
-			Position = UDim2.fromOffset(10, 242), Size = UDim2.new(1, -20, 1, -252),
+			Position = UDim2.fromOffset(10, 262), Size = UDim2.new(1, -20, 0, 0),
 			BackgroundTransparency = 1, ScrollBarThickness = 3, ScrollBarImageColor3 = WHITE,
 			ScrollBarImageTransparency = 0.55, ScrollingDirection = Enum.ScrollingDirection.Y,
 			CanvasSize = UDim2.new(), Parent = predictorWindow,
@@ -9081,6 +9151,11 @@ do
 	local function setPredictorEnabled(on)
 		on = on == true
 		Flags.dicePredictor = on
+		-- Enabling the predictor from a minimized/logo menu must reveal the
+		-- main HISANNO window as well; it must not replace the menu.
+		if on and type(setState) == "function" and (state == "logo" or state == "pill") then
+			setState("window")
+		end
 		if on == enabled and (not on or predictorWindow) then
 			render()
 			return
@@ -10167,7 +10242,9 @@ local function intro()
 		tween(layer, { BackgroundTransparency = 1 }, 0.25)
 		task.delay(0.24, function()
 			layer:Destroy()
-			state = Flags.autoHide and "logo" or "window"
+			-- A saved predictor is an additional view, never a reason to hide
+			-- the main HISANNO menu during startup.
+			state = (Flags.autoHide and not Flags.dicePredictor) and "logo" or "window"
 			show(state)
 			updateBlur()
 			selectPage(home)
