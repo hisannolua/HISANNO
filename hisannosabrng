@@ -699,6 +699,23 @@ end
 
 local Controls, Defaults, Internal, cleanups = {}, {}, {}, {}
 local totalOn = 0
+
+-- Apply a saved snapshot without allowing Auto Load's own controls to recurse.
+-- Startup also keeps Hide game UI off so the menu remains usable.
+local function applyConfigSnapshot(name, startup)
+	local snapshot = Configs[name]
+	if type(snapshot) ~= "table" then return false end
+	for id, value in pairs(snapshot) do
+		if id ~= "autoLoad" and id ~= "autoLoadConfig" and Controls[id]
+			and not (startup and id == "hideHud") then
+			local ok, err = pcall(Controls[id], value)
+			if not ok then warn("[HISANNO Config] " .. tostring(id) .. ": " .. tostring(err)) end
+		end
+	end
+	save()
+	return true
+end
+
 local function fire(id, value)
 	if Internal[id] then Internal[id](value) end
 	if Logic[id] then task.spawn(Logic[id], value) end
@@ -8576,6 +8593,444 @@ do
 	addToggle(screen, "hideHud", "Hide game UI", false)
 end
 
+-- Dice Predictor: read-only Color Dice state + local empirical history ------
+do
+	local COLORS = { "Yellow", "Red", "Blue", "Purple", "Orange", "Green" }
+	local COLOR_RGB = {
+		Yellow = rgb(255, 215, 0), Red = rgb(230, 50, 50), Blue = rgb(50, 120, 230),
+		Purple = rgb(160, 80, 200), Orange = rgb(255, 140, 30), Green = rgb(60, 200, 80),
+	}
+	local COLOR_SET = {}
+	for _, name in ipairs(COLORS) do COLOR_SET[name] = true end
+	local MAX_HISTORY, VISIBLE_HISTORY = 40, 8
+	local enabled, collapsed = false, false
+	local predictorGui, predictorWindow, predictorBody, historyContent
+	local statusLabel, recommendationLabel, currentLabel, collapseLabel
+	local colorLabels, historyRows = {}, {}
+	local staticContentHeight = 0
+	local uiConnections = {}
+	local stateConnection, retryGeneration = nil, 0
+	local currentState = nil
+	local history = {}
+	local seenResults = {}
+	local dragActive, dragStart, dragOrigin
+
+	local function cleanText(value, maxLength)
+		value = tostring(value or ""):gsub("[\r\n\t]", " ")
+		local cut = utf8.offset(value, maxLength + 1)
+		if cut then value = value:sub(1, cut - 1) end
+		return value
+	end
+	local function colorName(value)
+		if type(value) == "string" and COLOR_SET[value] then return value end
+		return nil
+	end
+	local function normalizeRound(round)
+		if type(round) ~= "table" then return nil end
+		local result = {}
+		for index = 1, 4 do
+			local name = colorName(round[index])
+			if name then result[#result + 1] = name end
+		end
+		if #result == 0 then return nil end
+		return result
+	end
+	local function normalizeHistory(source)
+		local result = {}
+		if type(source) ~= "table" then return result end
+		local first = #source > MAX_HISTORY and (#source - MAX_HISTORY + 1) or 1
+		for index = first, #source do
+			local raw = source[index]
+			if type(raw) == "table" then
+				local yourColor, opponentColor = colorName(raw.yourColor), colorName(raw.opponentColor)
+				local rounds = {}
+				if type(raw.rounds) == "table" then
+					for roundIndex = 1, math.min(#raw.rounds, 20) do
+						local round = normalizeRound(raw.rounds[roundIndex])
+						if round then rounds[#rounds + 1] = round end
+					end
+				end
+				if yourColor and opponentColor and #rounds > 0 then
+					local outcome = raw.outcome == "win" and "win" or raw.outcome == "loss" and "loss" or "tie"
+					result[#result + 1] = {
+						id = cleanText(raw.id, 64), yourColor = yourColor, opponentColor = opponentColor,
+						winnerColor = colorName(raw.winnerColor), outcome = outcome,
+						opponentName = cleanText(raw.opponentName, 24), rounds = rounds,
+						at = tonumber(raw.at) or 0,
+					}
+				end
+			end
+		end
+		return result
+	end
+	history = normalizeHistory(Flags.dicePredictorHistory)
+	Flags.dicePredictorHistory = history
+	for _, entry in ipairs(history) do
+		if entry.id ~= "" then seenResults[entry.id] = true end
+	end
+
+	local function calculateStats()
+		local result = {}
+		for _, name in ipairs(COLORS) do
+			result[name] = { rolls = 0, games = 0, wins = 0, losses = 0, ties = 0 }
+		end
+		for _, entry in ipairs(history) do
+			for _, round in ipairs(entry.rounds) do
+				for _, name in ipairs(round) do
+					if result[name] then result[name].rolls = result[name].rolls + 1 end
+				end
+			end
+			local item = result[entry.yourColor]
+			if item then
+				item.games = item.games + 1
+				if entry.outcome == "win" then item.wins = item.wins + 1
+				elseif entry.outcome == "loss" then item.losses = item.losses + 1
+				else item.ties = item.ties + 1 end
+			end
+		end
+		return result
+	end
+	local function percent(part, total)
+		if not total or total <= 0 then return nil end
+		return math.floor(part / total * 100 + 0.5)
+	end
+	local function percentText(value)
+		return value and (value .. "%") or "—"
+	end
+	local function recommendation(stats)
+		local bestRate, bestWins, candidates = -1, 0, {}
+		for _, name in ipairs(COLORS) do
+			local item = stats[name]
+			if item.games > 0 then
+				local rate = item.wins / item.games
+				if rate > bestRate then
+					bestRate, bestWins, candidates = rate, item.wins, { name }
+				elseif rate == bestRate then
+					candidates[#candidates + 1] = name
+				end
+			end
+		end
+		if #candidates == 0 then return "No data — pick any color" end
+		if bestWins == 0 then return "No wins yet — pick any color" end
+		return table.concat(candidates, ", ")
+	end
+
+	local function localSide(state)
+		if type(state.A) == "table" and state.A.UserId == LP.UserId then return "A" end
+		if type(state.B) == "table" and state.B.UserId == LP.UserId then return "B" end
+		return nil
+	end
+	local function recordResult(state)
+		local result = state.Result
+		local side = localSide(state)
+		if type(result) ~= "table" or not side or state.Id == nil then return false end
+		local key = tostring(state.Id)
+		if seenResults[key] then return false end
+		local yourColor = colorName(result["Color" .. side])
+		local otherSide = side == "A" and "B" or "A"
+		local opponentColor = colorName(result["Color" .. otherSide])
+		local rounds = {}
+		if type(result.Rounds) == "table" then
+			for index = 1, math.min(#result.Rounds, 20) do
+				local round = normalizeRound(result.Rounds[index])
+				if round then rounds[#rounds + 1] = round end
+			end
+		end
+		if not yourColor or not opponentColor or #rounds == 0 then return false end
+		local winnerSide = result.Winner == "A" and "A" or result.Winner == "B" and "B" or nil
+		local outcome = winnerSide == side and "win" or winnerSide == otherSide and "loss" or "tie"
+		local opponent = type(state[otherSide]) == "table" and state[otherSide] or {}
+		local entry = {
+			id = key, yourColor = yourColor, opponentColor = opponentColor,
+			winnerColor = winnerSide and colorName(result["Color" .. winnerSide]) or nil,
+			outcome = outcome, opponentName = cleanText(opponent.Name or opponent.DisplayName, 24),
+			rounds = rounds, at = os.time(),
+		}
+		history[#history + 1] = entry
+		while #history > MAX_HISTORY do table.remove(history, 1) end
+		seenResults[key] = true
+		Flags.dicePredictorHistory = history
+		save()
+		return true
+	end
+
+	local function uiConnect(signal, callback)
+		local connection = signal:Connect(callback)
+		table.insert(uiConnections, connection)
+		return connection
+	end
+	local function disconnectUI()
+		for _, connection in ipairs(uiConnections) do pcall(function() connection:Disconnect() end) end
+		uiConnections = {}
+		dragActive = nil
+	end
+	local function disconnectState()
+		retryGeneration = retryGeneration + 1
+		if stateConnection then pcall(function() stateConnection:Disconnect() end) end
+		stateConnection = nil
+	end
+	local function closePredictor()
+		disconnectState()
+		disconnectUI()
+		if predictorGui then predictorGui:Destroy() end
+		predictorGui, predictorWindow, predictorBody, historyContent = nil, nil, nil, nil
+		statusLabel, recommendationLabel, currentLabel, collapseLabel = nil, nil, nil, nil
+		colorLabels, historyRows = {}, {}
+	end
+
+	local function findStateRemote()
+		local ok, net = pcall(function()
+			local packages = ReplicatedStorage:FindFirstChild("Packages")
+			local module = packages and packages:FindFirstChild("Net")
+			if module then return require(module) end
+			return nil
+		end)
+		if ok and net then
+			local remoteOk, remote = pcall(function() return net:RemoteEvent("ColorDice/State") end)
+			if remoteOk and remote and remote:IsA("RemoteEvent") then return remote end
+		end
+		local scanOk, remote = pcall(function()
+			for _, object in ipairs(ReplicatedStorage:GetDescendants()) do
+				if object:IsA("RemoteEvent") and object.Name == "ColorDice/State" then return object end
+				if object:IsA("RemoteEvent") and object.Name == "State"
+					and object.Parent and object.Parent.Name == "ColorDice" then return object end
+			end
+			return nil
+		end)
+		return scanOk and remote or nil
+	end
+
+	local function render()
+		if not predictorWindow then return end
+		local stats = calculateStats()
+		local totalRolls = 0
+		for _, name in ipairs(COLORS) do totalRolls = totalRolls + stats[name].rolls end
+		if currentState and currentState.Phase == "Color" then
+			statusLabel.Text = "Pick a color — predictor is watching"
+		elseif currentState and currentState.Phase == "Rolling" then
+			statusLabel.Text = "Rolling — completed results are recorded"
+		else
+			statusLabel.Text = "Waiting for a Color Dice duel"
+		end
+		local side = currentState and localSide(currentState) or nil
+		local picked = side and type(currentState.Picked) == "table" and currentState.Picked[side] or nil
+		currentLabel.Text = "Current pick: " .. (colorName(picked) or "not set")
+		recommendationLabel.Text = "Suggested picks: " .. recommendation(stats)
+		for _, name in ipairs(COLORS) do
+			local item = stats[name]
+			colorLabels[name].roll.Text = "Dice: " .. percentText(percent(item.rolls, totalRolls)) .. "  (" .. item.rolls .. ")"
+			colorLabels[name].win.Text = "Win: " .. percentText(percent(item.wins, item.games)) .. "  (" .. item.wins .. "/" .. item.games .. ")"
+		end
+		local visible = 0
+		for rowIndex = 1, VISIBLE_HISTORY do
+			local row = historyRows[rowIndex]
+			local entry = history[#history - rowIndex + 1]
+			if entry then
+				visible = visible + 1
+				row.object.Visible = true
+				local outcome = entry.outcome == "win" and "YOU WIN" or entry.outcome == "loss" and "YOU LOST" or "TIE / OTHER"
+				row.title.Text = outcome .. "  ·  " .. entry.yourColor .. " vs " .. entry.opponentColor
+				row.title.TextColor3 = entry.outcome == "win" and rgb(110, 255, 90) or entry.outcome == "loss" and rgb(255, 100, 100) or rgb(255, 220, 70)
+				row.detail.Text = "Winner: " .. (entry.winnerColor or "unknown") .. "  ·  " .. #entry.rounds .. " round(s)"
+				local dice = {}
+				for _, round in ipairs(entry.rounds) do dice[#dice + 1] = table.concat(round, " ") end
+				row.rounds.Text = "Rounds: " .. table.concat(dice, " | ")
+			elseif rowIndex == 1 then
+				visible = 1
+				row.object.Visible = true
+				row.title.Text = "No completed results yet"
+				row.title.TextColor3 = MIST
+				row.detail.Text = "Play a Color Dice duel while the predictor is enabled."
+				row.rounds.Text = "Dice % = observed share; Win % = your historical wins."
+			else
+				row.object.Visible = false
+			end
+		end
+		local contentHeight = staticContentHeight
+		if visible > 0 then contentHeight = contentHeight + 6 + visible * 52 + (visible - 1) * 6 end
+		historyContent.Size = UDim2.new(1, 0, 0, contentHeight)
+		predictorBody.CanvasSize = UDim2.fromOffset(0, contentHeight)
+	end
+
+	local function ensureWindow()
+		if predictorWindow then return end
+		predictorGui = new("ScreenGui", {
+			Name = "HISANNO_DicePredictor", ResetOnSpawn = false, IgnoreGuiInset = true,
+			ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 1000, Parent = root,
+		})
+		predictorWindow = frame(predictorGui, 18, {
+			Name = "Window", Position = UDim2.new(0.5, -190, 0.5, -300), Size = UDim2.fromOffset(380, 600),
+			BackgroundColor3 = rgb(12, 12, 18), ZIndex = 1,
+		})
+		gradient(predictorWindow, { Rotation = 90, Color = ColorSequence.new(rgb(28, 28, 40), rgb(8, 8, 13)) })
+		stroke(predictorWindow, WHITE, 1.5, 0.3)
+		local header = frame(predictorWindow, nil, { Size = UDim2.new(1, 0, 0, 54), BackgroundTransparency = 1, ZIndex = 2 })
+		text(header, "Dice Predictor", 16, WHITE, { Position = UDim2.fromOffset(14, 14), Size = UDim2.fromOffset(124, 24), Font = Enum.Font.GothamBlack })
+		local tag = frame(header, 8, { Position = UDim2.fromOffset(140, 16), Size = UDim2.fromOffset(82, 21), BackgroundColor3 = rgb(255, 220, 70), ZIndex = 3 })
+		text(tag, "EXCLUSIVE", 9, INK, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold })
+		local dragArea = hit(header, { Size = UDim2.new(1, -104, 0, 54), ZIndex = 1 })
+		local function headerButton(caption, x, callback)
+			local button = hit(header, { Position = UDim2.fromOffset(x, 13), Size = UDim2.fromOffset(28, 28), BackgroundColor3 = OFF, BackgroundTransparency = 0.15, ZIndex = 4 })
+			corner(8).Parent = button
+			local label = text(button, caption, 13, WHITE, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold, ZIndex = 5 })
+			uiConnect(button.Activated, callback)
+			return label
+		end
+		collapseLabel = headerButton("−", 302, function()
+			collapsed = not collapsed
+			predictorWindow.Size = UDim2.fromOffset(380, collapsed and 58 or 600)
+			predictorBody.Visible = not collapsed
+			collapseLabel.Text = collapsed and "+" or "−"
+		end)
+		headerButton("X", 338, function()
+			if Controls.dicePredictor then
+				Controls.dicePredictor(false)
+				save()
+			else
+				enabled = false
+				Flags.dicePredictor = false
+				closePredictor()
+			end
+		end)
+		frame(header, nil, { Position = UDim2.fromOffset(0, 53), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = WHITE, BackgroundTransparency = 0.75, ZIndex = 3 })
+
+		predictorBody = new("ScrollingFrame", {
+			Position = UDim2.fromOffset(12, 64), Size = UDim2.new(1, -24, 1, -76),
+			BackgroundTransparency = 1, ScrollBarThickness = 3, ScrollBarImageColor3 = WHITE,
+			ScrollBarImageTransparency = 0.55, ScrollingDirection = Enum.ScrollingDirection.Y,
+			CanvasSize = UDim2.new(), Parent = predictorWindow,
+		})
+		historyContent = frame(predictorBody, nil, { Size = UDim2.new(1, 0, 0, 100), BackgroundTransparency = 1 })
+		list(historyContent, 6)
+		local itemCount = 0
+		local contentHeight = 0
+		local function addItem(height, transparency)
+			itemCount = itemCount + 1
+			local item = frame(historyContent, 10, {
+				Size = UDim2.new(1, 0, 0, height), LayoutOrder = itemCount,
+				BackgroundColor3 = WHITE, BackgroundTransparency = transparency,
+			})
+			contentHeight = contentHeight + height + (itemCount > 1 and 6 or 0)
+			return item
+		end
+		local statusItem = addItem(24, 1)
+		statusLabel = text(statusItem, "Waiting for a Color Dice duel", 11, WHITE, { Size = UDim2.fromScale(1, 1), Font = Enum.Font.GothamBold })
+		local noticeItem = addItem(46, 0.94)
+		text(noticeItem, "No 100% guarantee. Percentages are estimates from your saved results, not game odds.", 10, rgb(255, 220, 70), {
+			Position = UDim2.fromOffset(10, 7), Size = UDim2.new(1, -20, 1, -14), TextWrapped = true,
+			TextTruncate = Enum.TextTruncate.None, TextYAlignment = Enum.TextYAlignment.Top,
+		})
+		local recommendationItem = addItem(58, 0.9)
+		text(recommendationItem, "HISTORY-BASED RECOMMENDATION", 9, MIST, { Position = UDim2.fromOffset(10, 7), Size = UDim2.new(1, -20, 0, 13), Font = Enum.Font.GothamBold })
+		recommendationLabel = text(recommendationItem, "Suggested picks: No data — pick any color", 12, WHITE, { Position = UDim2.fromOffset(10, 27), Size = UDim2.new(1, -20, 0, 22), Font = Enum.Font.GothamBold })
+		local currentItem = addItem(20, 1)
+		currentLabel = text(currentItem, "Current pick: not set", 10, MIST, { Size = UDim2.fromScale(1, 1) })
+		local gridItem = addItem(216, 1)
+		local grid = frame(gridItem, nil, { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 })
+		new("UIGridLayout", { CellSize = UDim2.fromOffset(170, 68), CellPadding = UDim2.fromOffset(6, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = grid })
+		for index, name in ipairs(COLORS) do
+			local tile = frame(grid, 8, { Size = UDim2.fromOffset(170, 68), LayoutOrder = index, BackgroundColor3 = rgb(24, 24, 34), BackgroundTransparency = 0.08 })
+			stroke(tile, COLOR_RGB[name], 1, 0.35)
+			frame(tile, 0, { Position = UDim2.fromOffset(9, 10), Size = UDim2.fromOffset(12, 12), BackgroundColor3 = COLOR_RGB[name] })
+			text(tile, name, 11, COLOR_RGB[name], { Position = UDim2.fromOffset(28, 7), Size = UDim2.new(1, -36, 0, 16), Font = Enum.Font.GothamBold })
+			colorLabels[name] = {
+				roll = text(tile, "Dice: —", 9, WHITE, { Position = UDim2.fromOffset(10, 29), Size = UDim2.new(1, -20, 0, 13) }),
+				win = text(tile, "Win: —", 9, MIST, { Position = UDim2.fromOffset(10, 46), Size = UDim2.new(1, -20, 0, 13) }),
+			}
+		end
+		local historyTitle = addItem(22, 1)
+		text(historyTitle, "Previous results (newest first)", 10, WHITE, { Size = UDim2.fromScale(1, 1), Font = Enum.Font.GothamBold })
+		staticContentHeight = contentHeight
+		for rowIndex = 1, VISIBLE_HISTORY do
+			local rowObject = addItem(52, 0.94)
+			historyRows[rowIndex] = {
+				object = rowObject,
+				title = text(rowObject, "", 10, WHITE, { Position = UDim2.fromOffset(10, 5), Size = UDim2.new(1, -20, 0, 15), Font = Enum.Font.GothamBold }),
+				detail = text(rowObject, "", 9, MIST, { Position = UDim2.fromOffset(10, 22), Size = UDim2.new(1, -20, 0, 13) }),
+				rounds = text(rowObject, "", 8, MIST, { Position = UDim2.fromOffset(10, 36), Size = UDim2.new(1, -20, 0, 12) }),
+			}
+		end
+
+		local function sameDrag(input, mouseType)
+			return input == dragActive or (dragActive.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == mouseType)
+		end
+		uiConnect(dragArea.InputBegan, function(input)
+			if not isPress(input) then return end
+			dragActive, dragStart, dragOrigin = input, input.Position, predictorWindow.AbsolutePosition
+		end)
+		uiConnect(UIS.InputChanged, function(input)
+			if not dragActive or not sameDrag(input, Enum.UserInputType.MouseMovement) then return end
+			local delta = input.Position - dragStart
+			local view = predictorGui.AbsoluteSize
+			local width, height = predictorWindow.AbsoluteSize.X, predictorWindow.AbsoluteSize.Y
+			local x = math.clamp(dragOrigin.X + delta.X, 0, math.max(0, view.X - width))
+			local y = math.clamp(dragOrigin.Y + delta.Y, 0, math.max(0, view.Y - height))
+			predictorWindow.Position = UDim2.fromOffset(x, y)
+		end)
+		uiConnect(UIS.InputEnded, function(input)
+			if dragActive and (input == dragActive or input.UserInputType == Enum.UserInputType.MouseButton1) then dragActive = nil end
+		end)
+		predictorWindow.Size = UDim2.fromOffset(380, collapsed and 58 or 600)
+		predictorBody.Visible = not collapsed
+		render()
+	end
+
+	local function onState(state)
+		if not enabled or type(state) ~= "table" then return end
+		currentState = state
+		if state.Phase == "Rolling" and type(state.Result) == "table" then recordResult(state) end
+		render()
+	end
+	local function attachState()
+		disconnectState()
+		local generation = retryGeneration
+		local function tryAttach()
+			if not enabled or generation ~= retryGeneration then return end
+			local remote = findStateRemote()
+			if remote then
+				stateConnection = remote.OnClientEvent:Connect(onState)
+				return
+			end
+			task.delay(2, tryAttach)
+		end
+		tryAttach()
+	end
+	local function setPredictorEnabled(on)
+		on = on == true
+		Flags.dicePredictor = on
+		if on == enabled and (not on or predictorWindow) then
+			render()
+			return
+		end
+		enabled = on
+		if on then
+			ensureWindow()
+			attachState()
+		else
+			closePredictor()
+		end
+		render()
+	end
+	Internal.dicePredictor = setPredictorEnabled
+	table.insert(cleanups, function()
+		enabled = false
+		closePredictor()
+	end)
+
+	local predictorSection = newSection(misc, "Dice Predictor", "EXCLUSIVE · history-based estimates", "dots", true)
+	local notice = newRow(predictorSection, 34)
+	text(notice, "EXCLUSIVE", 9, rgb(255, 220, 70), { Position = UDim2.fromOffset(12, 0), Size = UDim2.fromOffset(76, 34), Font = Enum.Font.GothamBold })
+	text(notice, "No 100% guarantee. Estimates use your local history.", 9, MIST, { Position = UDim2.fromOffset(88, 0), Size = UDim2.new(1, -100, 1, 0), TextWrapped = true })
+	addToggle(predictorSection, "dicePredictor", "Enable separate predictor UI", false)
+	addAction(predictorSection, "Clear saved history", "Clear", function()
+		history, seenResults = {}, {}
+		Flags.dicePredictorHistory = history
+		save()
+		render()
+		toast("Dice predictor history cleared", true)
+	end)
+end
+
 -- Server --------------------------------------------------------------------
 local serverStats, players, watching = nil, {}, nil
 local function drawPlayers()
@@ -9135,11 +9590,11 @@ do
 			loadStyle(true)
 			local remove = pillButton(object, "Delete", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(78, 27) })
 			load.Activated:Connect(function()
-				for id, value in pairs(Configs[name] or {}) do
-					if Controls[id] then Controls[id](value) end
+				if applyConfigSnapshot(name, false) then
+					toast("Config loaded: " .. name, true)
+				else
+					toast("Config not found: " .. name, true)
 				end
-				save()
-				toast("Config loaded: " .. name, true)
 			end)
 			remove.Activated:Connect(function()
 				Configs[name] = nil
@@ -9160,7 +9615,9 @@ do
 		if cut then name = name:sub(1, cut - 1) end
 		local snapshot = {}
 		for id in pairs(Controls) do
-			if id ~= "hideHud" then snapshot[id] = Flags[id] end
+			if id ~= "hideHud" and id ~= "autoLoad" and id ~= "autoLoadConfig" then
+				snapshot[id] = Flags[id]
+			end
 		end
 		Configs[name] = snapshot
 		writeJson(CONFIGS, Configs)
@@ -9187,6 +9644,56 @@ do
 	keyCaption = addAction(bind, "Open or minimize", keyName, function()
 		waitingKey = true
 		keyCaption.Text = "Press a key"
+	end)
+end
+
+-- Auto Load: choose a saved config and apply it after startup ---------------
+do
+	local auto = newSection(config, "Auto Load", "Load a saved config when HISANNO starts", "disk", true)
+	addToggle(auto, "autoLoad", "Auto Load on startup", false, true)
+	if type(Flags.autoLoadConfig) ~= "string" then Flags.autoLoadConfig = "" end
+	Defaults.autoLoadConfig = ""
+	local line = newRow(auto, 40)
+	text(line, "Config name", 12, WHITE, { Position = UDim2.fromOffset(12, 0), Size = UDim2.fromOffset(88, 40) })
+	local nameBox = textBox(line, "Saved name (see Configs)", {
+		Position = UDim2.fromOffset(100, 5), Size = UDim2.new(1, -224, 0, 30), Text = Flags.autoLoadConfig,
+	})
+	local useButton, useStyle = pillButton(line, "Use", {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(112, 28),
+	})
+	paint(function() useStyle(true) end)
+	local function setAutoLoadName(value)
+		value = tostring(value or ""):match("^%s*(.-)%s*$")
+		local cut = utf8.offset(value, 26)
+		if cut then value = value:sub(1, cut - 1) end
+		Flags.autoLoadConfig = value
+		if nameBox.Text ~= value then nameBox.Text = value end
+	end
+	Controls.autoLoadConfig = setAutoLoadName
+	connect(useButton.Activated, function()
+		setAutoLoadName(nameBox.Text)
+		save()
+		if Flags.autoLoadConfig == "" then
+			toast("Enter a saved config name", true)
+		elseif not Configs[Flags.autoLoadConfig] then
+			toast("Config not found: " .. Flags.autoLoadConfig, true)
+		else
+			toast("Auto Load config: " .. Flags.autoLoadConfig, true)
+		end
+	end)
+	connect(nameBox.FocusLost, function(enter)
+		if enter then
+			setAutoLoadName(nameBox.Text)
+			save()
+		end
+	end)
+	addAction(auto, "Load selected config now", "Load", function()
+		local name = Flags.autoLoadConfig
+		if name == "" or not applyConfigSnapshot(name, false) then
+			toast("Config not found: " .. (name == "" and "none selected" or name), true)
+		else
+			toast("Config loaded: " .. name, true)
+		end
 	end)
 end
 
@@ -9593,6 +10100,15 @@ local function intro()
 			toast("HISANNO ready", true)
 		end)
 	end)
+end
+
+if Flags.autoLoad == true then
+	local name = Flags.autoLoadConfig
+	if type(name) == "string" and name ~= "" and applyConfigSnapshot(name, true) then
+		toast("Auto Load: " .. name, true)
+	else
+		toast("Auto Load: saved config not found", true)
+	end
 end
 
 paint(styleTabs)
