@@ -8603,9 +8603,10 @@ do
 	local COLOR_SET = {}
 	for _, name in ipairs(COLORS) do COLOR_SET[name] = true end
 	local MAX_HISTORY, VISIBLE_HISTORY = 40, 5
-	local PANEL_WIDTH, PANEL_HEIGHT, COLLAPSED_HEIGHT = 300, 420, 52
-	local enabled, collapsed = false, false
+	local PANEL_WIDTH, PANEL_HEIGHT, DETAILS_HEIGHT, COLLAPSED_HEIGHT = 300, 250, 420, 52
+	local enabled, collapsed, detailsVisible = false, false, false
 	local predictorGui, predictorWindow, predictorBody, predictorScale, historyContent
+	local actionCard, detailsButton, detailsLabel
 	local statusLabel, recommendationLabel, currentLabel, collapseLabel
 	local colorLabels, historyRows = {}, {}
 	local staticContentHeight = 0
@@ -8615,7 +8616,7 @@ do
 	local history = {}
 	local seenResults = {}
 	local dragActive, dragStart, dragOrigin
-	local lastViewX, lastViewY, lastLayoutCollapsed
+	local lastViewX, lastViewY, lastLayoutCollapsed, lastLayoutDetails
 
 	local function cleanText(value, maxLength)
 		value = tostring(value or ""):gsub("[\r\n\t]", " ")
@@ -8776,10 +8777,13 @@ do
 		disconnectUI()
 		if predictorGui then predictorGui:Destroy() end
 		predictorGui, predictorWindow, predictorBody, predictorScale, historyContent = nil, nil, nil, nil, nil
+		actionCard, detailsButton, detailsLabel = nil, nil, nil
 		statusLabel, recommendationLabel, currentLabel, collapseLabel = nil, nil, nil, nil
 		colorLabels, historyRows = {}, {}
 		currentState = nil
-		lastViewX, lastViewY, lastLayoutCollapsed = nil, nil, nil
+		detailsVisible = false
+		staticContentHeight = 0
+		lastViewX, lastViewY, lastLayoutCollapsed, lastLayoutDetails = nil, nil, nil, nil
 	end
 
 	local function findStateRemote()
@@ -8809,21 +8813,52 @@ do
 		local stats = calculateStats()
 		local totalRolls = 0
 		for _, name in ipairs(COLORS) do totalRolls = totalRolls + stats[name].rolls end
-		if currentState and currentState.Phase == "Color" then
-			statusLabel.Text = "Pick a color — predictor is watching"
-		elseif currentState and currentState.Phase == "Rolling" then
-			statusLabel.Text = "Rolling — completed results are recorded"
-		else
-			statusLabel.Text = "Waiting for a Color Dice duel"
-		end
+		local phase = currentState and currentState.Phase or nil
 		local side = currentState and localSide(currentState) or nil
 		local picked = side and type(currentState.Picked) == "table" and currentState.Picked[side] or nil
-		currentLabel.Text = "Current pick: " .. (colorName(picked) or "not set")
-		recommendationLabel.Text = "Suggested: " .. recommendation(stats)
+		local pickedName = colorName(picked)
+		local suggestion = recommendation(stats)
+		local suggestionText, suggestionColor
+		if suggestion == "No data — pick any color" or suggestion == "No wins yet — pick any color" then
+			suggestionText, suggestionColor = "ВЫБОР ЗА ТОБОЙ", theme.a
+		else
+			local prettySuggestion = suggestion:gsub(", ", " / ")
+			suggestionText = prettySuggestion:upper()
+			local first = suggestion:match("^([^,]+)") or suggestion
+			suggestionColor = COLOR_RGB[first] or theme.a
+		end
+
+		-- The main card answers only two questions: when to act and which color.
+		if phase == "Color" then
+			statusLabel.TextColor3 = theme.a
+			recommendationLabel.TextSize = 22
+			if pickedName then
+				statusLabel.Text = "ПИК ВЫБРАН"
+				recommendationLabel.Text = pickedName:upper()
+				recommendationLabel.TextColor3 = COLOR_RGB[pickedName] or WHITE
+				currentLabel.Text = "Можно наблюдать за раундом"
+			else
+				statusLabel.Text = "СЕЙЧАС ВЫБЕРИ ЦВЕТ"
+				recommendationLabel.Text = suggestionText
+				recommendationLabel.TextColor3 = suggestionColor
+				currentLabel.Text = "Твой пик ещё не выбран"
+			end
+		elseif phase == "Rolling" then
+			statusLabel.Text, statusLabel.TextColor3 = "СЕЙЧАС ИДЁТ РАУНД", WHITE
+			recommendationLabel.Text, recommendationLabel.TextColor3 = "ПОКА НЕ ПИТАЙ", WHITE
+			recommendationLabel.TextSize = 16
+			currentLabel.Text = pickedName and ("Твой пик: " .. pickedName) or "Жди следующего выбора"
+		else
+			statusLabel.Text, statusLabel.TextColor3 = "ОЖИДАНИЕ ИГРЫ", MIST
+			recommendationLabel.Text, recommendationLabel.TextColor3 = "ЖДИ ВЫБОРА ЦВЕТА", MIST
+			recommendationLabel.TextSize = 16
+			currentLabel.Text = "Подсказка появится при выборе"
+		end
+
 		for _, name in ipairs(COLORS) do
 			local item = stats[name]
-			colorLabels[name].roll.Text = "Dice: " .. percentText(percent(item.rolls, totalRolls)) .. "  (" .. item.rolls .. ")"
-			colorLabels[name].win.Text = "Win: " .. percentText(percent(item.wins, item.games)) .. "  (" .. item.wins .. "/" .. item.games .. ")"
+			colorLabels[name].roll.Text = "Выпало: " .. percentText(percent(item.rolls, totalRolls)) .. "  (" .. item.rolls .. ")"
+			colorLabels[name].win.Text = "Победы: " .. percentText(percent(item.wins, item.games)) .. "  (" .. item.wins .. "/" .. item.games .. ")"
 		end
 		local visible = 0
 		for rowIndex = 1, VISIBLE_HISTORY do
@@ -8832,20 +8867,20 @@ do
 			if entry then
 				visible = visible + 1
 				row.object.Visible = true
-				local outcome = entry.outcome == "win" and "YOU WIN" or entry.outcome == "loss" and "YOU LOST" or "TIE / OTHER"
+				local outcome = entry.outcome == "win" and "ВЫИГРАЛ" or entry.outcome == "loss" and "ПРОИГРАЛ" or "НИЧЬЯ"
 				row.title.Text = outcome .. "  ·  " .. entry.yourColor .. " vs " .. entry.opponentColor
 				row.title.TextColor3 = entry.outcome == "win" and rgb(110, 255, 90) or entry.outcome == "loss" and rgb(255, 100, 100) or rgb(255, 220, 70)
-				row.detail.Text = "Winner: " .. (entry.winnerColor or "unknown") .. "  ·  " .. #entry.rounds .. " round(s)"
+				row.detail.Text = "Победитель: " .. (entry.winnerColor or "неизвестен") .. "  ·  " .. #entry.rounds .. " раунд(ов)"
 				local dice = {}
 				for _, round in ipairs(entry.rounds) do dice[#dice + 1] = table.concat(round, " ") end
-				row.rounds.Text = "Rounds: " .. table.concat(dice, " | ")
+				row.rounds.Text = "Раунды: " .. table.concat(dice, " | ")
 			elseif rowIndex == 1 then
 				visible = 1
 				row.object.Visible = true
-				row.title.Text = "No completed results yet"
+				row.title.Text = "Пока нет результатов"
 				row.title.TextColor3 = MIST
-				row.detail.Text = "Play a Color Dice duel while the predictor is enabled."
-				row.rounds.Text = "Dice % = observed share; Win % = your historical wins."
+				row.detail.Text = "Играй Color Dice, чтобы видеть историю."
+				row.rounds.Text = "Проценты — только по локальной истории."
 			else
 				row.object.Visible = false
 			end
@@ -8857,17 +8892,21 @@ do
 	end
 
 	local function layoutPredictor(force)
-		if not predictorGui or not predictorWindow or not predictorScale or not predictorBody then return end
+		if not predictorGui or not predictorWindow or not predictorScale or not predictorBody
+			or not actionCard or not detailsButton then return end
 		local view = predictorGui.AbsoluteSize
 		if view.X < 1 or view.Y < 1 then return end
-		local height = collapsed and COLLAPSED_HEIGHT or PANEL_HEIGHT
-		if not force and view.X == lastViewX and view.Y == lastViewY and collapsed == lastLayoutCollapsed then return end
-		lastViewX, lastViewY, lastLayoutCollapsed = view.X, view.Y, collapsed
+		local height = collapsed and COLLAPSED_HEIGHT or (detailsVisible and DETAILS_HEIGHT or PANEL_HEIGHT)
+		if not force and view.X == lastViewX and view.Y == lastViewY
+			and collapsed == lastLayoutCollapsed and detailsVisible == lastLayoutDetails then return end
+		lastViewX, lastViewY, lastLayoutCollapsed, lastLayoutDetails = view.X, view.Y, collapsed, detailsVisible
 		local scale = math.min(1, (view.X - 24) / PANEL_WIDTH, (view.Y - 24) / height)
 		scale = math.max(0.35, scale)
 		predictorScale.Scale = scale
 		predictorWindow.Size = UDim2.fromOffset(PANEL_WIDTH, height)
-		predictorBody.Visible = not collapsed
+		predictorBody.Visible = detailsVisible and not collapsed
+		actionCard.Visible = not collapsed
+		detailsButton.Visible = not collapsed
 		-- AnchorPoint is (0, 0), so the right edge stays on the screen after scaling.
 		local scaledWidth, scaledHeight = PANEL_WIDTH * scale, height * scale
 		local x = math.max(12, view.X - scaledWidth - 12)
@@ -8882,16 +8921,14 @@ do
 			ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 1000, Parent = root,
 		})
 		predictorWindow = frame(predictorGui, 14, {
-			Name = "Window", AnchorPoint = Vector2.new(0, 0), Position = UDim2.new(1, -312, 0.5, -210),
+			Name = "Window", AnchorPoint = Vector2.new(0, 0), Position = UDim2.new(1, -312, 0.5, -125),
 			Size = UDim2.fromOffset(PANEL_WIDTH, PANEL_HEIGHT), BackgroundColor3 = rgb(12, 12, 18), ZIndex = 1,
 		})
 		gradient(predictorWindow, { Rotation = 90, Color = ColorSequence.new(rgb(30, 30, 42), rgb(11, 11, 16)) })
 		stroke(predictorWindow, theme.a, 1, 0.45)
 		predictorScale = new("UIScale", { Scale = 1, Parent = predictorWindow })
 		local header = frame(predictorWindow, nil, { Size = UDim2.new(1, 0, 0, 48), BackgroundTransparency = 1, ZIndex = 2 })
-		text(header, "Dice Predictor", 12, WHITE, { Position = UDim2.fromOffset(12, 13), Size = UDim2.fromOffset(104, 20), Font = Enum.Font.GothamBlack })
-		local tag = frame(header, 7, { Position = UDim2.fromOffset(122, 14), Size = UDim2.fromOffset(70, 19), BackgroundColor3 = rgb(255, 220, 70), ZIndex = 3 })
-		text(tag, "EXCLUSIVE", 8, INK, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold })
+		text(header, "Dice Predictor", 12, WHITE, { Position = UDim2.fromOffset(12, 13), Size = UDim2.fromOffset(150, 20), Font = Enum.Font.GothamBlack })
 		local dragArea = hit(header, { Size = UDim2.new(1, -82, 0, 48), ZIndex = 1 })
 		local function headerButton(caption, x, callback)
 			local button = hit(header, { Position = UDim2.fromOffset(x, 12), Size = UDim2.fromOffset(24, 24), BackgroundColor3 = OFF, BackgroundTransparency = 0.15, ZIndex = 4 })
@@ -8917,8 +8954,43 @@ do
 		end)
 		gradient(frame(header, nil, { Position = UDim2.fromOffset(0, 47), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = WHITE, BackgroundTransparency = 0.25, ZIndex = 3 }), { Color = accent() })
 
+		-- One prominent action card; statistics stay out of the way by default.
+		actionCard = frame(predictorWindow, 10, {
+			Name = "Action", Position = UDim2.fromOffset(10, 56), Size = UDim2.new(1, -20, 0, 142),
+			BackgroundColor3 = rgb(24, 24, 34), BackgroundTransparency = 0.04, ZIndex = 2,
+		})
+		stroke(actionCard, theme.a, 1, 0.25)
+		statusLabel = text(actionCard, "ОЖИДАНИЕ ИГРЫ", 10, MIST, {
+			Position = UDim2.fromOffset(10, 10), Size = UDim2.new(1, -20, 0, 14), Font = Enum.Font.GothamBold, ZIndex = 3,
+		})
+		recommendationLabel = text(actionCard, "ЖДИ ВЫБОРА ЦВЕТА", 16, WHITE, {
+			Position = UDim2.fromOffset(10, 31), Size = UDim2.new(1, -20, 0, 34),
+			Font = Enum.Font.GothamBlack, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 3,
+		})
+		currentLabel = text(actionCard, "Подсказка появится при выборе", 10, MIST, {
+			Position = UDim2.fromOffset(10, 73), Size = UDim2.new(1, -20, 0, 14), ZIndex = 3,
+		})
+		text(actionCard, "No 100% guarantee — local estimates only.", 8, rgb(255, 220, 70), {
+			Position = UDim2.fromOffset(10, 96), Size = UDim2.new(1, -20, 0, 32), TextWrapped = true,
+			TextTruncate = Enum.TextTruncate.None, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 3,
+		})
+
+		detailsButton = hit(predictorWindow, {
+			Name = "DetailsButton", Position = UDim2.fromOffset(10, 206), Size = UDim2.new(1, -20, 0, 28),
+			BackgroundColor3 = OFF, BackgroundTransparency = 0.15, ZIndex = 3,
+		})
+		corner(7).Parent = detailsButton
+		detailsLabel = text(detailsButton, "Детали: проценты и история  >", 9, WHITE, {
+			Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold, ZIndex = 4,
+		})
+		uiConnect(detailsButton.Activated, function()
+			detailsVisible = not detailsVisible
+			detailsLabel.Text = detailsVisible and "Скрыть детали  ^" or "Детали: проценты и история  >"
+			layoutPredictor(true)
+		end)
+
 		predictorBody = new("ScrollingFrame", {
-			Position = UDim2.fromOffset(10, 56), Size = UDim2.new(1, -20, 1, -66),
+			Position = UDim2.fromOffset(10, 242), Size = UDim2.new(1, -20, 1, -252),
 			BackgroundTransparency = 1, ScrollBarThickness = 3, ScrollBarImageColor3 = WHITE,
 			ScrollBarImageTransparency = 0.55, ScrollingDirection = Enum.ScrollingDirection.Y,
 			CanvasSize = UDim2.new(), Parent = predictorWindow,
@@ -8936,18 +9008,6 @@ do
 			contentHeight = contentHeight + height + (itemCount > 1 and 5 or 0)
 			return item
 		end
-		local statusItem = addItem(20, 1)
-		statusLabel = text(statusItem, "Waiting for a Color Dice duel", 10, WHITE, { Size = UDim2.fromScale(1, 1), Font = Enum.Font.GothamBold })
-		local noticeItem = addItem(36, 0.94)
-		text(noticeItem, "No 100% guarantee — local estimates only.", 9, rgb(255, 220, 70), {
-			Position = UDim2.fromOffset(8, 5), Size = UDim2.new(1, -16, 1, -10), TextWrapped = true,
-			TextTruncate = Enum.TextTruncate.None, TextYAlignment = Enum.TextYAlignment.Top,
-		})
-		local recommendationItem = addItem(48, 0.9)
-		text(recommendationItem, "HISTORY-BASED RECOMMENDATION", 8, MIST, { Position = UDim2.fromOffset(8, 5), Size = UDim2.new(1, -16, 0, 11), Font = Enum.Font.GothamBold })
-		recommendationLabel = text(recommendationItem, "Suggested: No data — pick any color", 11, WHITE, { Position = UDim2.fromOffset(8, 22), Size = UDim2.new(1, -16, 0, 20), Font = Enum.Font.GothamBold })
-		local currentItem = addItem(16, 1)
-		currentLabel = text(currentItem, "Current pick: not set", 9, MIST, { Size = UDim2.fromScale(1, 1) })
 		local gridItem = addItem(126, 1)
 		local grid = frame(gridItem, nil, { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 })
 		new("UIGridLayout", { CellSize = UDim2.fromOffset(134, 58), CellPadding = UDim2.fromOffset(5, 5), SortOrder = Enum.SortOrder.LayoutOrder, Parent = grid })
@@ -8957,12 +9017,12 @@ do
 			frame(tile, 0, { Position = UDim2.fromOffset(7, 7), Size = UDim2.fromOffset(9, 9), BackgroundColor3 = COLOR_RGB[name] })
 			text(tile, name, 10, COLOR_RGB[name], { Position = UDim2.fromOffset(21, 5), Size = UDim2.new(1, -28, 0, 14), Font = Enum.Font.GothamBold })
 			colorLabels[name] = {
-				roll = text(tile, "Dice: —", 8, WHITE, { Position = UDim2.fromOffset(8, 24), Size = UDim2.new(1, -16, 0, 12) }),
-				win = text(tile, "Win: —", 8, MIST, { Position = UDim2.fromOffset(8, 39), Size = UDim2.new(1, -16, 0, 12) }),
+				roll = text(tile, "Выпало: —", 8, WHITE, { Position = UDim2.fromOffset(8, 24), Size = UDim2.new(1, -16, 0, 12) }),
+				win = text(tile, "Победы: —", 8, MIST, { Position = UDim2.fromOffset(8, 39), Size = UDim2.new(1, -16, 0, 12) }),
 			}
 		end
 		local historyTitle = addItem(18, 1)
-		text(historyTitle, "Previous results (newest first)", 9, WHITE, { Size = UDim2.fromScale(1, 1), Font = Enum.Font.GothamBold })
+		text(historyTitle, "Предыдущие результаты", 9, WHITE, { Size = UDim2.fromScale(1, 1), Font = Enum.Font.GothamBold })
 		staticContentHeight = contentHeight
 		for rowIndex = 1, VISIBLE_HISTORY do
 			local rowObject = addItem(42, 0.94)
@@ -9040,17 +9100,17 @@ do
 		closePredictor()
 	end)
 
-	local predictorSection = newSection(misc, "Dice Predictor", "EXCLUSIVE · history-based estimates", "dots", true)
+	local predictorSection = newSection(misc, "Dice Predictor", "Когда и что выбирать", "dots", true)
 	local notice = newRow(predictorSection, 34)
-	text(notice, "EXCLUSIVE", 9, rgb(255, 220, 70), { Position = UDim2.fromOffset(12, 0), Size = UDim2.fromOffset(76, 34), Font = Enum.Font.GothamBold })
-	text(notice, "No 100% guarantee. Estimates use your local history.", 9, MIST, { Position = UDim2.fromOffset(88, 0), Size = UDim2.new(1, -100, 1, 0), TextWrapped = true })
-	addToggle(predictorSection, "dicePredictor", "Enable separate predictor UI", false)
-	addAction(predictorSection, "Clear saved history", "Clear", function()
+	text(notice, "ПОДСКАЗКА", 9, rgb(255, 220, 70), { Position = UDim2.fromOffset(12, 0), Size = UDim2.fromOffset(76, 34), Font = Enum.Font.GothamBold })
+	text(notice, "No 100% guarantee. Оценка по локальной истории.", 9, MIST, { Position = UDim2.fromOffset(88, 0), Size = UDim2.new(1, -100, 1, 0), TextWrapped = true })
+	addToggle(predictorSection, "dicePredictor", "Показать предиктор", false)
+	addAction(predictorSection, "Очистить историю", "Clear", function()
 		history, seenResults = {}, {}
 		Flags.dicePredictorHistory = history
 		save()
 		render()
-		toast("Dice predictor history cleared", true)
+		toast("История предиктора очищена", true)
 	end)
 end
 
