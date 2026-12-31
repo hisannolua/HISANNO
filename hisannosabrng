@@ -19,7 +19,7 @@ local CONFIG = {
 }
 
 -- СВОИ ФУНКЦИИ: имя = id переключателя. Пример:
--- function Logic.sniperOn(enabled) print("Снайпер:", enabled) end
+-- function Logic.sniperOn(enabled) print("Sniper:", enabled) end
 local Logic = {}
 
 -- картинки (base64), руками не менять
@@ -8602,7 +8602,7 @@ do
 	addToggle(screen, "hideHud", "Hide game UI", false)
 end
 
--- Dice Predictor: read-only Color Dice state + hosted AI + local fallback ---
+-- Dice Predictor: read-only Color Dice state + confirmation-only suggestions ---
 do
 	local COLORS = { "Yellow", "Red", "Blue", "Purple", "Orange", "Green" }
 	local COLOR_RGB = {
@@ -8612,22 +8612,19 @@ do
 	local COLOR_SET = {}
 	for _, name in ipairs(COLORS) do COLOR_SET[name] = true end
 	local MAX_HISTORY, VISIBLE_HISTORY = 40, 4
-	local HISTORY_ROW_HEIGHT, HISTORY_ROW_GAP = 58, 6
-	local MIN_RECOMMENDATION_GAMES = 3
-	local MIN_RECOMMENDATION_COLORS = 3
-	-- Pollinations Classic is anonymous, not unlimited. Keep the request small,
-	-- rate-limit it ourselves, and never use a response as a guarantee.
+	local HISTORY_ROW_HEIGHT, HISTORY_ROW_GAP = 54, 5
+	-- The endpoint is anonymous and rate-limited. Keep requests bounded and
+	-- never treat a previous win as a guarantee for the next round.
 	local AI_ENDPOINT = "https://text.pollinations.ai/"
 	local AI_MODEL = "openai-fast"
 	local AI_REQUEST_INTERVAL, AI_MAX_ATTEMPTS, AI_HISTORY_SAMPLE = 30, 2, 6
 	local PANEL_SCALE, COLLAPSED_SCALE = 0.9, 0.78
-	local PANEL_WIDTH, PANEL_HEIGHT, DETAILS_HEIGHT, COLLAPSED_HEIGHT = 300, 264, 460, 52
-	local enabled, collapsed, detailsVisible = false, false, false
-	local predictorGui, predictorWindow, predictorBody, predictorScale, historyContent
-	local actionCard, detailsButton, detailsLabel, detailsBorder
+	local PANEL_WIDTH, PANEL_HEIGHT, COLLAPSED_HEIGHT = 300, 226, 52
+	local enabled, collapsed = false, false
+	local predictorGui, predictorWindow, predictorScale
+	local actionCard
 	local statusLabel, recommendationLabel, currentLabel, collapseLabel
-	local colorLabels, colorIcons, historyRows = {}, {}, {}
-	local staticContentHeight = 0
+	local colorIcons = {}
 	local uiConnections = {}
 	local stateConnection, retryGeneration = nil, 0
 	local currentState = nil
@@ -8635,13 +8632,17 @@ do
 	local history = {}
 	local seenResults = {}
 	local dragActive, dragStart, dragOrigin
-	local lastViewX, lastViewY, lastLayoutCollapsed, lastLayoutDetails
+	local lastViewX, lastViewY, lastLayoutCollapsed
+	-- History belongs to the main menu, not to the floating predictor window.
+	local historyScroll, historyContent
+	local historyRows = {}
 	local render, requestAIRecommendation
 	local aiSession = 0
 	local aiPending, aiRetryScheduled = false, false
 	local aiLastAttemptAt = 0
 	local aiAttemptSignature, aiAttemptCount = nil, 0
-	local aiResult, aiResultSignature = nil, nil
+	local aiResult, aiResultSignature, aiResultFallback = nil, nil, false
+	local lastConfirmation = nil
 
 	local function cleanText(value, maxLength)
 		value = tostring(value or ""):gsub("[\r\n\t]", " ")
@@ -8697,70 +8698,6 @@ do
 		if entry.id ~= "" then seenResults[entry.id] = true end
 	end
 
-	local function calculateStats()
-		local result = {}
-		for _, name in ipairs(COLORS) do
-			result[name] = { rolls = 0, games = 0, wins = 0, losses = 0, ties = 0 }
-		end
-		local function addGame(color, outcome)
-			local item = result[color]
-			if not item then return end
-			item.games = item.games + 1
-			if outcome == "win" then item.wins = item.wins + 1
-			elseif outcome == "loss" then item.losses = item.losses + 1
-			else item.ties = item.ties + 1 end
-		end
-		for _, entry in ipairs(history) do
-			for _, round in ipairs(entry.rounds) do
-				for _, name in ipairs(round) do
-					if result[name] then result[name].rolls = result[name].rolls + 1 end
-				end
-			end
-			-- Count both players. Otherwise a color is invisible just because
-			-- the local player never picked it, leaving one color to dominate.
-			addGame(entry.yourColor, entry.outcome)
-			if entry.opponentColor ~= entry.yourColor then
-				local opponentOutcome = entry.outcome == "win" and "loss"
-					or entry.outcome == "loss" and "win" or "tie"
-				addGame(entry.opponentColor, opponentOutcome)
-			end
-		end
-		return result
-	end
-	local function percent(part, total)
-		if not total or total <= 0 then return nil end
-		return math.floor(part / total * 100 + 0.5)
-	end
-	local function percentText(value)
-		return value and (value .. "%") or "—"
-	end
-	local function recommendation(stats)
-		local bestScore, bestWins, candidates = -1, 0, {}
-		local eligible = 0
-		for _, name in ipairs(COLORS) do
-			local item = stats[name]
-			if item.games >= MIN_RECOMMENDATION_GAMES then
-				eligible = eligible + 1
-				-- Bayesian smoothing prevents one lucky game (for example
-				-- Orange 1/1) from becoming a permanent 100% recommendation.
-				local score = (item.wins + 1) / (item.games + 2)
-				if score > bestScore + 0.0001 then
-					bestScore, bestWins, candidates = score, item.wins, { name }
-				elseif math.abs(score - bestScore) <= 0.0001 then
-					if item.wins > bestWins then
-						bestWins, candidates = item.wins, { name }
-					elseif item.wins == bestWins then
-						candidates[#candidates + 1] = name
-					end
-				end
-			end
-		end
-		-- A single color (or a two-color sample) is not enough evidence.
-		if eligible < MIN_RECOMMENDATION_COLORS or #candidates == 0 then return "No data — pick any color" end
-		if bestWins == 0 then return "No wins yet — pick any color" end
-		return table.concat(candidates, ", ")
-	end
-
 	local function localSide(state)
 		if type(state.A) == "table" and (state.A.UserId == LP.UserId or state.A.Id == LP.UserId) then return "A" end
 		if type(state.B) == "table" and (state.B.UserId == LP.UserId or state.B.Id == LP.UserId) then return "B" end
@@ -8775,9 +8712,7 @@ do
 		local winnerName = type(winner) == "string" and winner:lower() or nil
 		if winnerName == "a" then return side == "A" and "win" or "loss" end
 		if winnerName == "b" then return side == "B" and "win" or "loss" end
-		if winnerName == "tie" or winnerName == "draw" then
-			return "tie"
-		end
+		if winnerName == "tie" or winnerName == "draw" then return "tie" end
 		local winnerId = type(winner) == "number" and winner
 			or type(winner) == "table" and (winner.UserId or winner.Id) or nil
 		if winnerId ~= nil then
@@ -8851,38 +8786,36 @@ do
 		save()
 		return true
 	end
+	local function pickedColor(state)
+		if type(state) ~= "table" then return nil end
+		local side = localSide(state)
+		if not side then return nil end
+		local picked = type(state.Picked) == "table" and state.Picked[side] or state.Picked
+		if type(picked) == "table" then picked = picked.Color or picked.Name end
+		return colorName(picked)
+	end
 
-	-- Build the prompt from a whitelist, not by serializing history entries:
-	-- entries also contain opponent names, game IDs, and timestamps.
-	local function buildAIPrompt(stats)
+	-- Only colors and outcomes are sent. Names, game IDs and timestamps stay local.
+	local function buildAIPrompt(pickedName)
 		local lines = {
-			"Analyze anonymous Color Dice history. Return exactly one color: Yellow, Red, Blue, Purple, Orange, Green. No explanation.",
-			"Calculate wins/games for each color and prefer stronger samples; random outcomes are not guaranteed.",
+			"Choose exactly one color for the next Color Dice round: Yellow, Red, Blue, Purple, Orange, Green.",
+			"Past results do not guarantee future outcomes. Do not use percentages or win rates. Return only the color.",
 		}
-		local statParts = {}
-		for _, color in ipairs(COLORS) do
-			local item = stats[color]
-			table.insert(statParts, string.format(
-				"%s rolls=%d games=%d wins=%d losses=%d ties=%d",
-				color, item.rolls, item.games, item.wins, item.losses, item.ties
-			))
-		end
-		table.insert(lines, "Stats: " .. table.concat(statParts, "; "))
+		if pickedName then table.insert(lines, "Confirmed pick: " .. pickedName) end
 		local recent = {}
 		local first = math.max(1, #history - AI_HISTORY_SAMPLE + 1)
 		for index = first, #history do
 			local entry = history[index]
-			table.insert(recent, string.format("%s/%s:%s:%s",
-				entry.yourColor, entry.opponentColor, entry.outcome, entry.winnerColor or "tie"))
+			table.insert(recent, string.format("%s/%s:%s",
+				entry.yourColor, entry.opponentColor, entry.outcome))
 		end
 		if #recent > 0 then
-			table.insert(lines, "Recent oldest to newest: " .. table.concat(recent, "; "))
+			table.insert(lines, "Recent anonymous results: " .. table.concat(recent, "; "))
 		end
 		return table.concat(lines, "\n")
 	end
 
-	-- Accept only a response containing one unambiguous color. In particular,
-	-- never display a raw model response or follow instructions inside it.
+	-- Accept one unambiguous color. Never display a raw model response.
 	local function parseAIResponse(body)
 		if type(body) ~= "string" or #body > 512 then return nil end
 		local found = nil
@@ -8897,21 +8830,27 @@ do
 		end
 		return found
 	end
-
 	local function urlEncode(value)
 		return (value:gsub("([^A-Za-z0-9_%-%.~])", function(char)
 			return string.format("%%%02X", string.byte(char))
 		end))
 	end
-
+	local function randomColor()
+		return COLORS[math.random(1, #COLORS)]
+	end
 	local function resetAI()
 		aiSession = aiSession + 1
 		aiPending, aiRetryScheduled = false, false
 		aiAttemptSignature, aiAttemptCount = nil, 0
-		aiResult, aiResultSignature = nil, nil
-		-- Keep aiLastAttemptAt: a new round must not bypass the rate limit.
+		aiResult, aiResultSignature, aiResultFallback = nil, nil, false
+		-- Keep aiLastAttemptAt so a new round cannot bypass the request throttle.
 	end
-
+	local function setAIFallback(prompt)
+		if aiResultSignature == prompt then return end
+		aiResult = randomColor()
+		aiResultSignature = prompt
+		aiResultFallback = true
+	end
 	local function scheduleAIRetry()
 		if aiRetryScheduled or aiAttemptCount >= AI_MAX_ATTEMPTS then return end
 		local session = aiSession
@@ -8923,22 +8862,45 @@ do
 			if requestAIRecommendation then requestAIRecommendation() end
 		end)
 	end
+	local function finishAIFailure(prompt)
+		if aiAttemptCount >= AI_MAX_ATTEMPTS then
+			setAIFallback(prompt)
+		else
+			scheduleAIRetry()
+		end
+		if render then render() end
+	end
 
 	requestAIRecommendation = function(prompt)
 		if not enabled or not currentState or currentState.Phase ~= "Color" then return end
-		if not prompt then prompt = buildAIPrompt(calculateStats()) end
+		local pickedName = pickedColor(currentState)
+		if not pickedName then return end
+		if not prompt then prompt = buildAIPrompt(pickedName) end
 		if aiResult and aiResultSignature == prompt then return end
-		if aiPending or aiRetryScheduled then return end
 		if aiAttemptSignature ~= prompt then
+			-- Invalidate an older request when the confirmed pick changes.
+			aiSession = aiSession + 1
+			aiPending, aiRetryScheduled = false, false
 			aiAttemptSignature, aiAttemptCount = prompt, 0
+			aiResult, aiResultSignature, aiResultFallback = nil, nil, false
 		end
-		if aiAttemptCount >= AI_MAX_ATTEMPTS then return end
+		if aiPending or aiRetryScheduled then return end
+		if aiAttemptCount >= AI_MAX_ATTEMPTS then
+			setAIFallback(prompt)
+			if render then render() end
+			return
+		end
 		local canHttpGet = game and type(game.HttpGet) == "function"
 		local canRequestAsync = HttpService and type(HttpService.RequestAsync) == "function"
-		if not canHttpGet and not canRequestAsync then return end
+		if not canHttpGet and not canRequestAsync then
+			setAIFallback(prompt)
+			if render then render() end
+			return
+		end
 		local now = os.time()
 		if now - aiLastAttemptAt < AI_REQUEST_INTERVAL then
 			scheduleAIRetry()
+			if render then render() end
 			return
 		end
 
@@ -8949,8 +8911,6 @@ do
 		local session = aiSession
 		task.spawn(function()
 			local ok, body = pcall(function()
-				-- Prefer Roblox's native request path over an executor HttpGet,
-				-- which can be cached or return a stale response.
 				if canRequestAsync then
 					local requestOk, responseBody = pcall(function()
 						local response = HttpService:RequestAsync({
@@ -8958,38 +8918,33 @@ do
 							Headers = { ["Accept"] = "text/plain", ["Cache-Control"] = "no-cache" },
 						})
 						if not response or not response.Success then
-							error(response and response.Body or "AI request failed", 0)
+							error(response and response.Body or "Suggestion request failed", 0)
 						end
 						return response.Body
 					end)
 					if requestOk then return responseBody end
 				end
-				-- Some executors allow HttpGet but block HttpService requests.
 				if canHttpGet then return game:HttpGet(url) end
-				error("AI request failed", 0)
+				error("Suggestion request failed", 0)
 			end)
-			-- A response from an old round or a closed panel is never applied.
 			if session ~= aiSession then return end
 			aiPending = false
 			if not enabled or not currentState or currentState.Phase ~= "Color" then return end
-			local currentStats = calculateStats()
-			local currentPrompt = buildAIPrompt(currentStats)
+			local currentPick = pickedColor(currentState)
+			if not currentPick then return end
+			local currentPrompt = buildAIPrompt(currentPick)
 			if currentPrompt ~= prompt then
 				if render then render() end
 				return
 			end
 			local color = ok and parseAIResponse(body) or nil
-			local item = color and currentStats[color] or nil
-			-- Never let a model invent a color with insufficient history or no
-			-- wins; fall back to the local statistics instead of showing bad advice.
-			if color and (not item or item.games < MIN_RECOMMENDATION_GAMES or item.wins <= 0) then
-				color = nil
-			end
 			if color then
-				aiResult, aiResultSignature = color, prompt
+				-- Any of the six colors is valid; do not filter by win rate.
+				aiResult, aiResultSignature, aiResultFallback = color, prompt, false
 			else
-				aiResult, aiResultSignature = nil, nil
-				scheduleAIRetry()
+				aiResult, aiResultSignature, aiResultFallback = nil, nil, false
+				finishAIFailure(prompt)
+				return
 			end
 			if render then render() end
 		end)
@@ -9012,20 +8967,18 @@ do
 	end
 	local function closePredictor()
 		resetAI()
+		lastConfirmation = nil
 		disconnectState()
 		disconnectUI()
 		if predictorGui then predictorGui:Destroy() end
-		predictorGui, predictorWindow, predictorBody, predictorScale, historyContent = nil, nil, nil, nil, nil
-		actionCard, detailsButton, detailsLabel, detailsBorder = nil, nil, nil, nil
+		predictorGui, predictorWindow, predictorScale = nil, nil, nil
+		actionCard = nil
 		statusLabel, recommendationLabel, currentLabel, collapseLabel = nil, nil, nil, nil
-		colorLabels, colorIcons, historyRows = {}, {}, {}
+		colorIcons = {}
 		currentState = nil
 		lastOutcome, lastResultSignature, lastGameId = nil, nil, nil
-		detailsVisible = false
-		staticContentHeight = 0
-		lastViewX, lastViewY, lastLayoutCollapsed, lastLayoutDetails = nil, nil, nil, nil
+		lastViewX, lastViewY, lastLayoutCollapsed = nil, nil, nil
 	end
-
 	local function findStateRemote()
 		local ok, net = pcall(function()
 			local packages = ReplicatedStorage:FindFirstChild("Packages")
@@ -9048,205 +9001,140 @@ do
 		return scanOk and remote or nil
 	end
 
+	local function renderHistory()
+		if not historyScroll or not historyContent then return end
+		local visible = 0
+		for rowIndex = 1, VISIBLE_HISTORY do
+			local row = historyRows[rowIndex]
+			if row then
+				local entry = history[#history - rowIndex + 1]
+				if entry then
+					visible = visible + 1
+					row.object.Visible = true
+					local won, lost = entry.outcome == "win", entry.outcome == "loss"
+					local outcomeColor = won and rgb(110, 255, 90) or lost and rgb(255, 100, 100) or rgb(255, 220, 70)
+					local outcome = won and "YOU WON" or lost and "YOU LOST" or "DRAW"
+					row.object.BackgroundColor3 = rgb(24, 24, 34)
+					row.object.BackgroundTransparency = 0.08
+					row.accent.BackgroundColor3 = outcomeColor
+					row.border.Color = outcomeColor
+					row.border.Transparency = 0.55
+					row.title.Text = outcome .. "  ·  " .. entry.yourColor .. " vs " .. entry.opponentColor
+					row.title.TextColor3 = outcomeColor
+					local opponentName = entry.opponentName ~= "" and entry.opponentName or "Opponent"
+					row.detail.Text = "Opponent: " .. opponentName .. "  ·  " .. #entry.rounds .. " round(s)"
+					row.rounds.Text = "Winner: " .. (entry.winnerColor or "Draw")
+				elseif rowIndex == 1 then
+					visible = 1
+					row.object.Visible = true
+					row.object.BackgroundColor3 = rgb(24, 24, 34)
+					row.object.BackgroundTransparency = 0.08
+					row.accent.BackgroundColor3 = MIST
+					row.border.Color = WHITE
+					row.border.Transparency = 0.75
+					row.title.Text = "No history yet"
+					row.title.TextColor3 = WHITE
+					row.detail.Text = "Finish a Color Dice round."
+					row.rounds.Text = "Results appear here immediately."
+				else
+					row.object.Visible = false
+				end
+			end
+		end
+		local contentHeight = 0
+		for rowIndex = 1, VISIBLE_HISTORY do
+			local row = historyRows[rowIndex]
+			if row and row.object.Visible then
+				contentHeight = contentHeight + HISTORY_ROW_HEIGHT + (contentHeight > 0 and HISTORY_ROW_GAP or 0)
+			end
+		end
+		historyContent.Size = UDim2.new(1, 0, 0, contentHeight)
+		historyScroll.CanvasSize = UDim2.fromOffset(0, contentHeight)
+	end
+
 	render = function()
+		renderHistory()
 		if not predictorWindow then return end
-		local stats = calculateStats()
-		local totalRolls = 0
-		for _, name in ipairs(COLORS) do totalRolls = totalRolls + stats[name].rolls end
 		local phase = currentState and currentState.Phase or nil
 		if phase == "Color" then lastOutcome, lastResultSignature = nil, nil end
 		local liveOutcome = nil
 		if currentState and phase ~= "Color" then liveOutcome = resultOutcome(currentState) end
 		local displayOutcome = liveOutcome or lastOutcome
-		local side = currentState and localSide(currentState) or nil
-		local picked = side and type(currentState.Picked) == "table" and currentState.Picked[side] or nil
-		local pickedName = colorName(picked)
-		local localSuggestion = recommendation(stats)
-		local noDataSuggestion = localSuggestion == "No data — pick any color" or localSuggestion == "No wins yet — pick any color"
-		local aiPrompt = buildAIPrompt(stats)
-		local suggestionFromAI = not noDataSuggestion and aiResult ~= nil and aiResultSignature == aiPrompt
-		local suggestion = suggestionFromAI and aiResult or localSuggestion
-		local aiAttemptCurrent = aiAttemptSignature == aiPrompt
-		local aiAttemptsExhausted = aiAttemptCurrent and aiAttemptCount >= AI_MAX_ATTEMPTS
-			and not aiPending and not aiRetryScheduled
-		local aiTransportAvailable = (HttpService and type(HttpService.RequestAsync) == "function")
-			or (game and type(game.HttpGet) == "function") or false
-		-- Do not flash the local recommendation while the first AI answer is
-		-- still pending. After retries are exhausted, the local fallback returns.
-		local aiWaiting = phase == "Color" and not noDataSuggestion and not suggestionFromAI
-			and aiTransportAvailable and not aiAttemptsExhausted
-		local suggestionText, suggestionColor
-		if aiWaiting then
-			suggestionText, suggestionColor = "ОЖИДАЮ AI…", MIST
-		elseif noDataSuggestion then
-			suggestionText, suggestionColor = "ВЫБОР ЗА ТОБОЙ", theme.a
-		else
-			local prettySuggestion = suggestion:gsub(", ", " / ")
-			suggestionText = prettySuggestion:upper()
-			local first = suggestion:match("^([^,]+)") or suggestion
-			suggestionColor = COLOR_RGB[first] or theme.a
-		end
-		local suggestedColors = {}
-		if not noDataSuggestion and not aiWaiting then
-			for candidate in suggestion:gmatch("[^,]+") do
-				candidate = candidate:match("^%s*(.-)%s*$")
-				if colorName(candidate) then suggestedColors[candidate] = true end
-			end
-		end
+		local pickedName = pickedColor(currentState)
+		local prompt = pickedName and buildAIPrompt(pickedName) or nil
+		local resultCurrent = prompt and aiResult ~= nil and aiResultSignature == prompt
+		local suggestion = resultCurrent and aiResult or nil
+		local fallback = resultCurrent and aiResultFallback == true
 
-		-- A completed result takes priority over the phase label. The server
-		-- can send Result with Rolling, Finished, or no phase at all.
 		if displayOutcome then
 			local won = displayOutcome == "win"
 			local lost = displayOutcome == "loss"
 			local resultColor = won and rgb(110, 255, 90) or lost and rgb(255, 100, 100) or rgb(255, 220, 70)
-			statusLabel.Text, statusLabel.TextColor3 = "РАУНД ЗАВЕРШЁН", resultColor
-			recommendationLabel.Text = won and "YOU WON" or lost and "YOU LOST" or "НИЧЬЯ"
+			statusLabel.Text, statusLabel.TextColor3 = "ROUND COMPLETE", resultColor
+			recommendationLabel.Text = won and "YOU WON" or lost and "YOU LOST" or "DRAW"
 			recommendationLabel.TextColor3 = resultColor
 			recommendationLabel.TextSize = 22
 			local recordedKey = currentState and resultKey(currentState) or nil
-			currentLabel.Text = recordedKey and seenResults[recordedKey] and "Результат сохранён в истории" or "Результат показан"
-		-- The main card answers only two questions: when to act and which color.
+			currentLabel.Text = recordedKey and seenResults[recordedKey] and "Result saved to history" or "Result shown"
 		elseif phase == "Color" then
 			statusLabel.TextColor3 = theme.a
 			recommendationLabel.TextSize = 20
-			if aiWaiting then
-				-- AI-first: never flash the local color while the answer is pending.
-				statusLabel.Text = pickedName and "ПИК ВЫБРАН" or "ЗАПРОС К AI"
-				recommendationLabel.Text = "ОЖИДАЮ AI…"
-				recommendationLabel.TextColor3 = MIST
-				currentLabel.Text = pickedName and ("Твой пик: " .. pickedName) or "Только ответ AI"
-			elseif pickedName then
-				statusLabel.Text = "ПИК ВЫБРАН"
-				if noDataSuggestion then
-					-- Without enough history there is no recommendation to show;
-					-- keep the actual pick visible instead of inventing one.
-					recommendationLabel.Text = "ПИК: " .. pickedName:upper()
-					recommendationLabel.TextColor3 = COLOR_RGB[pickedName] or WHITE
-					currentLabel.Text = "Нет данных — выбор за тобой"
+			if pickedName then
+				statusLabel.Text = "PICK CONFIRMED"
+				if suggestion then
+					recommendationLabel.Text = (fallback and "RANDOM: " or "SUGGESTION: ") .. suggestion:upper()
+					recommendationLabel.TextColor3 = COLOR_RGB[suggestion] or theme.a
+					currentLabel.Text = "Your pick: " .. pickedName
 				else
-					-- Do not let a previously picked BLUE hide a different
-					-- recommendation. The pick remains visible in Guidance.
-					recommendationLabel.Text = suggestionText
-					recommendationLabel.TextColor3 = suggestionColor
-					currentLabel.Text = "Твой пик: " .. pickedName
+					recommendationLabel.Text = "PICK: " .. pickedName:upper()
+					recommendationLabel.TextColor3 = COLOR_RGB[pickedName] or WHITE
+					currentLabel.Text = "Waiting for a suggestion…"
 				end
 			else
-				statusLabel.Text = "СЕЙЧАС ВЫБЕРИ ЦВЕТ"
-				recommendationLabel.Text = suggestionText
-				recommendationLabel.TextColor3 = suggestionColor
-				currentLabel.Text = noDataSuggestion and "Нет данных — выбор за тобой" or "Выбор по истории"
+				statusLabel.Text = "CHOOSE A COLOR"
+				recommendationLabel.Text = "—"
+				recommendationLabel.TextColor3 = MIST
+				currentLabel.Text = "Pick a color"
 			end
 		elseif phase == "Rolling" then
-			statusLabel.Text, statusLabel.TextColor3 = "РАУНД ИДЁТ", WHITE
+			statusLabel.Text, statusLabel.TextColor3 = "ROUND IN PROGRESS", WHITE
 			recommendationLabel.Text, recommendationLabel.TextColor3 = "—", MIST
 			recommendationLabel.TextSize = 16
-			currentLabel.Text = pickedName and ("Твой пик: " .. pickedName) or "Раунд в процессе"
+			currentLabel.Text = pickedName and ("Your pick: " .. pickedName) or "Round in progress"
 		else
-			statusLabel.Text, statusLabel.TextColor3 = "ГОТОВ К РАБОТЕ", MIST
+			statusLabel.Text, statusLabel.TextColor3 = "READY", MIST
 			recommendationLabel.Text, recommendationLabel.TextColor3 = "—", MIST
 			recommendationLabel.TextSize = 16
-			currentLabel.Text = "Подключись к Color Dice"
+			currentLabel.Text = "Connect to Color Dice"
 		end
 
 		for _, color in ipairs(COLORS) do
 			local icon = colorIcons[color]
 			if icon then
-				local active = false
-				if phase == "Color" then
-					if noDataSuggestion then
-						-- With no evidence, show only the actual pick.
-						active = pickedName == color
-					else
-						-- Recommendation highlighting must not be replaced by a stale
-						-- pick; the pick remains visible in the Guidance label.
-						active = suggestedColors[color] == true
-					end
-				elseif phase == "Rolling" then
-					active = pickedName == color
-				end
+				-- Only the actual pick is highlighted; no win-rate recommendation.
+				local active = (phase == "Color" or phase == "Rolling") and pickedName == color
 				icon.object.BackgroundTransparency = active and 0.05 or 0.62
 				icon.ring.Transparency = active and 0.05 or 0.75
 				icon.ring.Thickness = active and 2 or 1
 				icon.label.TextColor3 = active and icon.foreground or WHITE
 			end
 		end
-
-		for _, name in ipairs(COLORS) do
-			local item = stats[name]
-			colorLabels[name].roll.Text = "Выпало: " .. percentText(percent(item.rolls, totalRolls)) .. "  (" .. item.rolls .. ")"
-			colorLabels[name].win.Text = "Винрейт: " .. percentText(percent(item.wins, item.games)) .. "  (" .. item.wins .. "/" .. item.games .. ")"
-		end
-		local visible = 0
-		for rowIndex = 1, VISIBLE_HISTORY do
-			local row = historyRows[rowIndex]
-			local entry = history[#history - rowIndex + 1]
-			if entry then
-				visible = visible + 1
-				row.object.Visible = true
-				local won, lost = entry.outcome == "win", entry.outcome == "loss"
-				local outcomeColor = won and rgb(110, 255, 90) or lost and rgb(255, 100, 100) or rgb(255, 220, 70)
-				local outcome = won and "YOU WON" or lost and "YOU LOST" or "НИЧЬЯ"
-				row.object.BackgroundColor3 = rgb(24, 24, 34)
-				row.object.BackgroundTransparency = 0.08
-				row.accent.BackgroundColor3 = outcomeColor
-				row.border.Color = outcomeColor
-				row.border.Transparency = 0.55
-				row.title.Text = outcome .. "  ·  " .. entry.yourColor .. " vs " .. entry.opponentColor
-				row.title.TextColor3 = outcomeColor
-				local opponentName = entry.opponentName ~= "" and entry.opponentName or "Соперник"
-				row.detail.Text = "Соперник: " .. opponentName .. "  ·  " .. #entry.rounds .. " раунд(ов)"
-				row.rounds.Text = "Победитель: " .. (entry.winnerColor or "ничья")
-			elseif rowIndex == 1 then
-				visible = 1
-				row.object.Visible = true
-				row.object.BackgroundColor3 = rgb(24, 24, 34)
-				row.object.BackgroundTransparency = 0.08
-				row.accent.BackgroundColor3 = MIST
-				row.border.Color = WHITE
-				row.border.Transparency = 0.75
-				row.title.Text = "История пока пуста"
-				row.title.TextColor3 = WHITE
-				row.detail.Text = "Заверши раунд Color Dice."
-				row.rounds.Text = "Результат появится здесь сразу."
-			else
-				row.object.Visible = false
-			end
-		end
-		local contentHeight = staticContentHeight
-		if visible > 0 then
-			contentHeight = contentHeight + HISTORY_ROW_GAP + visible * HISTORY_ROW_HEIGHT + (visible - 1) * HISTORY_ROW_GAP
-		end
-		historyContent.Size = UDim2.new(1, 0, 0, contentHeight)
-		predictorBody.CanvasSize = UDim2.fromOffset(0, contentHeight)
-
-		-- Request during an open color choice, even when a pick is already
-		-- shown separately. A stale pick must not permanently block new advice.
-		if phase == "Color" and not displayOutcome and not noDataSuggestion then
-			requestAIRecommendation(aiPrompt)
-		end
 	end
 
 	local function layoutPredictor(force)
-		if not predictorGui or not predictorWindow or not predictorScale or not predictorBody
-			or not actionCard or not detailsButton then return end
+		if not predictorGui or not predictorWindow or not predictorScale or not actionCard then return end
 		local view = predictorGui.AbsoluteSize
 		if view.X < 1 or view.Y < 1 then return end
-		local height = collapsed and COLLAPSED_HEIGHT or (detailsVisible and DETAILS_HEIGHT or PANEL_HEIGHT)
+		local height = collapsed and COLLAPSED_HEIGHT or PANEL_HEIGHT
 		if not force and view.X == lastViewX and view.Y == lastViewY
-			and collapsed == lastLayoutCollapsed and detailsVisible == lastLayoutDetails then return end
-		lastViewX, lastViewY, lastLayoutCollapsed, lastLayoutDetails = view.X, view.Y, collapsed, detailsVisible
+			and collapsed == lastLayoutCollapsed then return end
+		lastViewX, lastViewY, lastLayoutCollapsed = view.X, view.Y, collapsed
 		local baseScale = collapsed and COLLAPSED_SCALE or PANEL_SCALE
 		local scale = math.min(baseScale, (view.X - 24) / PANEL_WIDTH, (view.Y - 24) / height)
 		scale = math.max(0.35, scale)
 		predictorScale.Scale = scale
 		predictorWindow.Size = UDim2.fromOffset(PANEL_WIDTH, height)
-		local bodyHeight = detailsVisible and not collapsed and math.max(0, height - 272) or 0
-		predictorBody.Size = UDim2.new(1, -20, 0, bodyHeight)
-		predictorBody.Visible = bodyHeight > 0
 		actionCard.Visible = not collapsed
-		detailsButton.Visible = not collapsed
-		-- AnchorPoint is (0, 0), so the right edge stays on the screen after scaling.
 		local scaledWidth, scaledHeight = PANEL_WIDTH * scale, height * scale
 		local x = math.max(12, view.X - scaledWidth - 12)
 		local y = math.max(12, (view.Y - scaledHeight) * 0.5)
@@ -9255,11 +9143,8 @@ do
 
 	local function ensureWindow()
 		if predictorWindow then return end
-		-- Also cover a GUI left by an interrupted earlier run.
 		for _, object in ipairs(root:GetDescendants()) do
-			if object:IsA("ScreenGui") and object.Name == "HISANNO_DicePredictor" then
-				object:Destroy()
-			end
+			if object:IsA("ScreenGui") and object.Name == "HISANNO_DicePredictor" then object:Destroy() end
 		end
 		predictorGui = new("ScreenGui", {
 			Name = "HISANNO_DicePredictor", ResetOnSpawn = false, IgnoreGuiInset = true,
@@ -9274,12 +9159,11 @@ do
 		predictorScale = new("UIScale", { Scale = 1, Parent = predictorWindow })
 		local header = frame(predictorWindow, nil, { Size = UDim2.new(1, 0, 0, 48), BackgroundTransparency = 1, ZIndex = 2 })
 		local brand = frame(header, 8, {
-			Position = UDim2.fromOffset(10, 9), Size = UDim2.fromOffset(30, 30),
-			BackgroundColor3 = INK, ZIndex = 3,
+			Position = UDim2.fromOffset(10, 9), Size = UDim2.fromOffset(30, 30), BackgroundColor3 = INK, ZIndex = 3,
 		})
 		stroke(brand, theme.a, 1, 0.35)
 		drawLogo(brand, 18)
-		text(header, "HISANNO DICE PREDICTER", 9, WHITE, {
+		text(header, "HISANNO DICE PREDICTOR", 9, WHITE, {
 			Name = "PredictorTitle", Position = UDim2.fromOffset(48, 16), Size = UDim2.new(1, -132, 0, 18),
 			Font = Enum.Font.GothamBlack, TextTruncate = Enum.TextTruncate.None, ZIndex = 3,
 		})
@@ -9316,16 +9200,6 @@ do
 		end
 		collapseLabel = headerButton("−", 236, function()
 			collapsed = not collapsed
-			if collapsed then
-				-- Expanding always returns to the compact card, not an
-				-- unexpected Details panel left over from the previous state.
-				detailsVisible = false
-				if detailsLabel then detailsLabel.Text = "ДЕТАЛИ И ИСТОРИЯ  >" end
-				if detailsBorder then
-					detailsBorder.Color = WHITE
-					detailsBorder.Transparency = 0.68
-				end
-			end
 			collapseLabel.Text = collapsed and "+" or "−"
 			layoutPredictor(true)
 		end)
@@ -9341,7 +9215,6 @@ do
 		end)
 		gradient(frame(header, nil, { Position = UDim2.fromOffset(0, 47), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = WHITE, BackgroundTransparency = 0.25, ZIndex = 3 }), { Color = accent() })
 
-		-- One prominent action card; statistics stay out of the way by default.
 		actionCard = frame(predictorWindow, 10, {
 			Name = "Action", Position = UDim2.fromOffset(10, 62), Size = UDim2.new(1, -20, 0, 154),
 			BackgroundColor3 = rgb(24, 24, 34), BackgroundTransparency = 0.04, ZIndex = 2,
@@ -9350,7 +9223,7 @@ do
 		gradient(stroke(actionCard, WHITE, 1), {
 			Rotation = 90, Transparency = NumberSequence.new(0.68, 0.95),
 		})
-		statusLabel = text(actionCard, "ГОТОВ К РАБОТЕ", 10, MIST, {
+		statusLabel = text(actionCard, "READY", 10, MIST, {
 			Name = "Status", Position = UDim2.fromOffset(10, 8), Size = UDim2.new(1, -20, 0, 13), Font = Enum.Font.GothamBold, ZIndex = 3,
 		})
 		recommendationLabel = text(actionCard, "—", 16, WHITE, {
@@ -9375,78 +9248,13 @@ do
 			})
 			colorIcons[color] = { object = holder, ring = ring, label = label, foreground = foreground }
 		end
-		currentLabel = text(actionCard, "Подсказка появится при выборе цвета", 9, MIST, {
+		currentLabel = text(actionCard, "Pick a color", 9, MIST, {
 			Name = "Guidance", Position = UDim2.fromOffset(10, 96), Size = UDim2.new(1, -20, 0, 13), ZIndex = 3,
 		})
-		text(actionCard, "No 100% guarantee — AI + local fallback.", 8, rgb(255, 220, 70), {
+		text(actionCard, "No guarantee. Past results are not a prediction.", 8, rgb(255, 220, 70), {
 			Position = UDim2.fromOffset(10, 113), Size = UDim2.new(1, -20, 0, 30), TextWrapped = true,
 			TextTruncate = Enum.TextTruncate.None, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 3,
 		})
-
-		detailsButton, detailsLabel, detailsBorder = predictorButton(predictorWindow, "ДЕТАЛИ И ИСТОРИЯ  >", {
-			Name = "DetailsButton", Position = UDim2.fromOffset(10, 224), Size = UDim2.new(1, -20, 0, 30),
-			BackgroundColor3 = OFF, BackgroundTransparency = 0.15, ZIndex = 3,
-		}, function()
-			detailsVisible = not detailsVisible
-			detailsLabel.Text = detailsVisible and "СКРЫТЬ ДЕТАЛИ  ^" or "ДЕТАЛИ И ИСТОРИЯ  >"
-			detailsBorder.Color = detailsVisible and theme.a or WHITE
-			detailsBorder.Transparency = detailsVisible and 0.25 or 0.68
-			layoutPredictor(true)
-		end)
-		detailsLabel.TextSize = 9
-
-		predictorBody = new("ScrollingFrame", {
-			Position = UDim2.fromOffset(10, 262), Size = UDim2.new(1, -20, 0, 0),
-			BackgroundTransparency = 1, ScrollBarThickness = 3, ScrollBarImageColor3 = WHITE,
-			ScrollBarImageTransparency = 0.55, ScrollingDirection = Enum.ScrollingDirection.Y,
-			CanvasSize = UDim2.new(), Parent = predictorWindow,
-		})
-		historyContent = frame(predictorBody, nil, { Size = UDim2.new(1, 0, 0, 100), BackgroundTransparency = 1 })
-		list(historyContent, HISTORY_ROW_GAP)
-		local itemCount = 0
-		local contentHeight = 0
-		local function addItem(height, transparency, color)
-			itemCount = itemCount + 1
-			local item = frame(historyContent, 10, {
-				Size = UDim2.new(1, 0, 0, height), LayoutOrder = itemCount,
-				BackgroundColor3 = color or WHITE, BackgroundTransparency = transparency,
-			})
-			contentHeight = contentHeight + height + (itemCount > 1 and HISTORY_ROW_GAP or 0)
-			return item
-		end
-		local gridItem = addItem(184, 1)
-		gridItem.ClipsDescendants = true
-		local grid = frame(gridItem, nil, { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 })
-		new("UIGridLayout", { CellSize = UDim2.fromOffset(134, 58), CellPadding = UDim2.fromOffset(5, 5), SortOrder = Enum.SortOrder.LayoutOrder, Parent = grid })
-		for index, name in ipairs(COLORS) do
-			local tile = frame(grid, 7, { Size = UDim2.fromOffset(134, 58), LayoutOrder = index, BackgroundColor3 = rgb(24, 24, 34), BackgroundTransparency = 0.08 })
-			gradient(tile, { Rotation = 90, Color = ColorSequence.new(rgb(30, 30, 42), rgb(11, 11, 16)) })
-			stroke(tile, COLOR_RGB[name], 1, 0.35)
-			frame(tile, 0, { Position = UDim2.fromOffset(7, 7), Size = UDim2.fromOffset(9, 9), BackgroundColor3 = COLOR_RGB[name] })
-			text(tile, name, 10, COLOR_RGB[name], { Position = UDim2.fromOffset(21, 5), Size = UDim2.new(1, -28, 0, 14), Font = Enum.Font.GothamBold })
-			colorLabels[name] = {
-				roll = text(tile, "Выпало: —", 8, WHITE, { Position = UDim2.fromOffset(8, 24), Size = UDim2.new(1, -16, 0, 12) }),
-				win = text(tile, "Винрейт: —", 8, MIST, { Position = UDim2.fromOffset(8, 39), Size = UDim2.new(1, -16, 0, 12) }),
-			}
-		end
-		local historyTitle = addItem(18, 1)
-		text(historyTitle, "ИСТОРИЯ  ·  последние результаты", 9, WHITE, { Size = UDim2.fromScale(1, 1), Font = Enum.Font.GothamBold })
-		staticContentHeight = contentHeight
-		for rowIndex = 1, VISIBLE_HISTORY do
-			local rowObject = addItem(HISTORY_ROW_HEIGHT, 0.08, rgb(24, 24, 34))
-			rowObject.Name = "HistoryRow_" .. rowIndex
-			local accent = frame(rowObject, 0, {
-				Name = "OutcomeAccent", Position = UDim2.fromOffset(0, 6), Size = UDim2.fromOffset(3, HISTORY_ROW_HEIGHT - 12),
-				BackgroundColor3 = MIST, ZIndex = 2,
-			})
-			local border = stroke(rowObject, WHITE, 1, 0.75)
-			historyRows[rowIndex] = {
-				object = rowObject, accent = accent, border = border,
-				title = text(rowObject, "", 9, WHITE, { Position = UDim2.fromOffset(14, 7), Size = UDim2.new(1, -24, 0, 14), Font = Enum.Font.GothamBold }),
-				detail = text(rowObject, "", 8, MIST, { Position = UDim2.fromOffset(14, 25), Size = UDim2.new(1, -24, 0, 12) }),
-				rounds = text(rowObject, "", 8, MIST, { Position = UDim2.fromOffset(14, 41), Size = UDim2.new(1, -24, 0, 11) }),
-			}
-		end
 
 		local function sameDrag(input, mouseType)
 			return input == dragActive or (dragActive.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == mouseType)
@@ -9480,16 +9288,13 @@ do
 		local phase = state.Phase
 		local gameId = resultKey(state)
 		local gameChanged = gameId ~= previousGameId and (gameId ~= nil or previousGameId ~= nil)
-		-- Invalidate in-flight AI work when the round or phase changes. A pick
-		-- alone does not change the historical statistics or the AI prompt.
 		if gameChanged or phase ~= "Color" or (phase == "Color" and previousPhase ~= "Color") then
 			resetAI()
+			lastConfirmation = nil
 		end
 		if phase == "Color" or (gameId and lastGameId and gameId ~= lastGameId) then
 			lastOutcome, lastResultSignature = nil, nil
 		end
-		-- Do not wait for Rolling: some servers send the final Result in
-		-- Finished or in a state without a phase.
 		local outcome = phase ~= "Color" and resultOutcome(state) or nil
 		if outcome then
 			local key = resultKey(state)
@@ -9497,11 +9302,26 @@ do
 			local signature = resultSignature(state, outcome)
 			if signature ~= lastResultSignature then
 				lastResultSignature, lastOutcome = signature, outcome
-				local message = outcome == "win" and "YOU WON" or outcome == "loss" and "YOU LOST" or "НИЧЬЯ"
+				local message = outcome == "win" and "YOU WON" or outcome == "loss" and "YOU LOST" or "DRAW"
 				toast(message, true)
 			end
 		end
 		if gameId then lastGameId = gameId end
+
+		-- A request is made only after a color has been confirmed by Picked.
+		local pickedName = pickedColor(state)
+		if phase == "Color" and not pickedName and lastConfirmation ~= nil then
+			lastConfirmation = nil
+			resetAI()
+		end
+		if phase == "Color" and pickedName then
+			local confirmation = (gameId or "unknown") .. "|" .. pickedName
+			if confirmation ~= lastConfirmation then
+				lastConfirmation = confirmation
+				resetAI()
+				requestAIRecommendation(buildAIPrompt(pickedName), pickedName)
+			end
+		end
 		render()
 	end
 	local function attachState()
@@ -9521,15 +9341,11 @@ do
 	local function setPredictorEnabled(on)
 		on = on == true
 		Flags.dicePredictor = on
-		-- The predictor is an additional view, never a replacement for the
-		-- main menu. Reveal it even during the intro or a rapid state change.
 		if on then
 			if type(setState) == "function" then
 				setState("window")
 			else
 				-- addToggle applies saved values while build() is still running.
-				-- Defer predictor creation until the menu transition function exists;
-				-- otherwise a UI error here aborts the rest of the main menu build.
 				task.defer(function() setPredictorEnabled(Flags.dicePredictor == true) end)
 				return
 			end
@@ -9554,19 +9370,59 @@ do
 		closePredictor()
 	end)
 
-	local predictorSection = newSection(misc, "Dice Predictor", "Когда и что выбирать", "dots", true)
+	local predictorSection = newSection(misc, "Dice Predictor", "When and what to pick", "dots", true)
 	local notice = newRow(predictorSection, 34)
-	text(notice, "ПОДСКАЗКА", 9, rgb(255, 220, 70), { Position = UDim2.fromOffset(12, 0), Size = UDim2.fromOffset(76, 34), Font = Enum.Font.GothamBold })
-	text(notice, "No 100% guarantee. AI + локальная история.", 9, MIST, { Position = UDim2.fromOffset(88, 0), Size = UDim2.new(1, -100, 1, 0), TextWrapped = true })
-	addToggle(predictorSection, "dicePredictor", "Показать предиктор", false)
-	addAction(predictorSection, "Очистить историю", "Clear", function()
+	local exclusiveTag = frame(notice, 6, {
+		Name = "ExclusiveTag", Position = UDim2.fromOffset(12, 6), Size = UDim2.fromOffset(82, 22),
+		BackgroundColor3 = rgb(255, 220, 70), BackgroundTransparency = 0.2,
+	})
+	text(exclusiveTag, "EXCLUSIVE", 8, INK, {
+		Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center,
+		TextYAlignment = Enum.TextYAlignment.Center, Font = Enum.Font.GothamBold,
+	})
+	text(notice, "No guarantee. Past results are not a prediction.", 9, MIST, {
+		Position = UDim2.fromOffset(104, 0), Size = UDim2.new(1, -116, 1, 0), TextWrapped = true,
+	})
+	local historyTitleRow = newRow(predictorSection, 22)
+	text(historyTitleRow, "HISTORY  ·  recent results", 9, WHITE, {
+		Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -24, 1, 0), Font = Enum.Font.GothamBold,
+	})
+	local historyRow = newRow(predictorSection, 220)
+	historyScroll = new("ScrollingFrame", {
+		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ScrollBarThickness = 3,
+		ScrollBarImageColor3 = WHITE, ScrollBarImageTransparency = 0.55,
+		ScrollingDirection = Enum.ScrollingDirection.Y, CanvasSize = UDim2.new(), Parent = historyRow,
+	})
+	historyContent = frame(historyScroll, nil, { Size = UDim2.new(1, 0, 0, 100), BackgroundTransparency = 1 })
+	list(historyContent, HISTORY_ROW_GAP)
+	for rowIndex = 1, VISIBLE_HISTORY do
+		local rowObject = frame(historyContent, 8, {
+			Size = UDim2.new(1, 0, 0, HISTORY_ROW_HEIGHT), LayoutOrder = rowIndex,
+			BackgroundColor3 = rgb(24, 24, 34), BackgroundTransparency = 0.08,
+		})
+		local accentObject = frame(rowObject, 0, {
+			Position = UDim2.fromOffset(0, 6), Size = UDim2.fromOffset(3, HISTORY_ROW_HEIGHT - 12),
+			BackgroundColor3 = MIST, ZIndex = 2,
+		})
+		local border = stroke(rowObject, WHITE, 1, 0.75)
+		historyRows[rowIndex] = {
+			object = rowObject, accent = accentObject, border = border,
+			title = text(rowObject, "", 9, WHITE, { Position = UDim2.fromOffset(14, 7), Size = UDim2.new(1, -24, 0, 14), Font = Enum.Font.GothamBold }),
+			detail = text(rowObject, "", 8, MIST, { Position = UDim2.fromOffset(14, 25), Size = UDim2.new(1, -24, 0, 12) }),
+			rounds = text(rowObject, "", 8, MIST, { Position = UDim2.fromOffset(14, 39), Size = UDim2.new(1, -24, 0, 11) }),
+		}
+	end
+	addToggle(predictorSection, "dicePredictor", "Show predictor", false)
+	addAction(predictorSection, "Clear history", "Clear", function()
 		resetAI()
+		lastConfirmation = nil
 		history, seenResults = {}, {}
 		Flags.dicePredictorHistory = history
 		save()
 		render()
-		toast("История предиктора очищена", true)
+		toast("Predictor history cleared", true)
 	end)
+	render()
 end
 
 -- Server --------------------------------------------------------------------
