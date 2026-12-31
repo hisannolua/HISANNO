@@ -9526,9 +9526,11 @@ do
 			if type(setState) == "function" then
 				setState("window")
 			else
-				-- During build the menu transition function is not assigned yet.
-				-- Remember the requested view so startup cannot hide the menu.
-				state = "window"
+				-- addToggle applies saved values while build() is still running.
+				-- Defer predictor creation until the menu transition function exists;
+				-- otherwise a UI error here aborts the rest of the main menu build.
+				task.defer(function() setPredictorEnabled(Flags.dicePredictor == true) end)
+				return
 			end
 			if window then window.Visible = true end
 		end
