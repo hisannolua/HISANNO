@@ -8628,6 +8628,7 @@ do
 	local colorIcons = {}
 	local uiConnections = {}
 	local stateConnection, retryGeneration = nil, 0
+	local retryQueued, retryAt = false, 0
 	local currentState = nil
 	local lastOutcome, lastResultSignature, lastGameId = nil, nil, nil
 	local history = {}
@@ -8637,14 +8638,24 @@ do
 	-- History belongs to the main menu, not to the floating predictor window.
 	local historyScroll, historyContent
 	local historyRows = {}
+	local historyDirty = true
 	local render, requestAIRecommendation
+	-- Remote and AI callbacks only change Lua state. The main menu's
+	-- RenderStepped callback performs all Instance/GUI work.
+	local renderQueued, syncQueued, revealQueued = false, false, false
+	local building = true
+	local toastQueue = {}
+	local function queueRender() renderQueued = true end
+	local function queueToast(message, important)
+		table.insert(toastQueue, { message = message, important = important })
+	end
 	local aiSession = 0
 	local aiPending, aiRetryScheduled = false, false
 	local aiAttemptToken = nil
 	local aiLastAttemptAt = 0
 	local aiAttemptSignature, aiAttemptCount = nil, 0
 	local aiResult, aiResultSignature, aiResultFallback = nil, nil, false
-	local lastConfirmation = nil
+	local lastConfirmation, roundPrompt = nil, nil
 
 	local function cleanText(value, maxLength)
 		value = tostring(value or ""):gsub("[\r\n\t]", " ")
@@ -8785,6 +8796,7 @@ do
 		while #history > MAX_HISTORY do table.remove(history, 1) end
 		seenResults[key] = true
 		Flags.dicePredictorHistory = history
+		historyDirty = true
 		save()
 		return true
 	end
@@ -8846,6 +8858,7 @@ do
 		aiAttemptToken = nil
 		aiAttemptSignature, aiAttemptCount = nil, 0
 		aiResult, aiResultSignature, aiResultFallback = nil, nil, false
+		roundPrompt = nil
 		-- Keep aiLastAttemptAt so a new round cannot bypass the request throttle.
 	end
 	local function setAIFallback(prompt)
@@ -8868,18 +8881,22 @@ do
 	local function finishAIFailure(prompt)
 		-- Keep a color visible even while another attempt is pending.
 		setAIFallback(prompt)
-		if aiAttemptCount < AI_MAX_ATTEMPTS then scheduleAIRetry() end
-		if render then render() end
+		-- Pick must not start another request, including a delayed retry.
+		if currentState and currentState.Phase == "Ready" and aiAttemptCount < AI_MAX_ATTEMPTS then
+			scheduleAIRetry()
+		end
+		queueRender()
 	end
 
 	requestAIRecommendation = function(prompt)
-		if not enabled or not currentState or currentState.Phase ~= "Color" then return end
-		local pickedName = pickedColor(currentState)
-		if not pickedName then return end
-		if not prompt then prompt = buildAIPrompt(pickedName) end
+		if not enabled or not currentState or currentState.Phase ~= "Ready" then return end
+		-- Every request, including a retry, starts during Ready. An in-flight
+		-- response may finish during Color/Pick without starting new work.
+		prompt = prompt or roundPrompt or buildAIPrompt()
+		roundPrompt = prompt
 		if aiResult and aiResultSignature == prompt and not aiResultFallback then return end
 		if aiAttemptSignature ~= prompt then
-			-- Invalidate an older request when the confirmed pick changes.
+			-- Invalidate an older request when the round/prompt changes.
 			aiSession = aiSession + 1
 			aiPending, aiRetryScheduled = false, false
 			aiAttemptToken = nil
@@ -8891,20 +8908,20 @@ do
 		if aiPending or aiRetryScheduled then return end
 		if aiAttemptCount >= AI_MAX_ATTEMPTS then
 			setAIFallback(prompt)
-			if render then render() end
+			queueRender()
 			return
 		end
 		local canHttpGet = game and type(game.HttpGet) == "function"
 		local canRequestAsync = HttpService and type(HttpService.RequestAsync) == "function"
 		if not canHttpGet and not canRequestAsync then
 			setAIFallback(prompt)
-			if render then render() end
+			queueRender()
 			return
 		end
 		local now = os.time()
 		if now - aiLastAttemptAt < AI_REQUEST_INTERVAL then
 			scheduleAIRetry()
-			if render then render() end
+			queueRender()
 			return
 		end
 
@@ -8923,7 +8940,7 @@ do
 			aiPending, aiRetryScheduled = false, false
 			aiAttemptCount = AI_MAX_ATTEMPTS
 			setAIFallback(prompt)
-			if render then render() end
+			queueRender()
 		end)
 		task.spawn(function()
 			local ok, body = pcall(function()
@@ -8946,12 +8963,11 @@ do
 			if session ~= aiSession or aiAttemptToken ~= token then return end
 			aiAttemptToken = nil
 			aiPending = false
-			if not enabled or not currentState or currentState.Phase ~= "Color" then return end
-			local currentPick = pickedColor(currentState)
-			if not currentPick then return end
-			local currentPrompt = buildAIPrompt(currentPick)
-			if currentPrompt ~= prompt then
-				if render then render() end
+			if not enabled or not currentState then return end
+			-- A response belongs to the Ready request even if Pick arrived while
+			-- the network request was in flight. New rounds invalidate it above.
+			if roundPrompt ~= prompt then
+				queueRender()
 				return
 			end
 			local color = ok and parseAIResponse(body) or nil
@@ -8963,7 +8979,7 @@ do
 				finishAIFailure(prompt)
 				return
 			end
-			if render then render() end
+			queueRender()
 		end)
 	end
 
@@ -8979,6 +8995,7 @@ do
 	end
 	local function disconnectState()
 		retryGeneration = retryGeneration + 1
+		retryQueued = false
 		if stateConnection then pcall(function() stateConnection:Disconnect() end) end
 		stateConnection = nil
 	end
@@ -8996,22 +9013,49 @@ do
 		lastOutcome, lastResultSignature, lastGameId = nil, nil, nil
 		lastViewX, lastViewY, lastLayoutCollapsed = nil, nil, nil
 	end
-	local function findStateRemote()
-		local ok, net = pcall(function()
-			local packages = ReplicatedStorage:FindFirstChild("Packages")
-			local module = packages and packages:FindFirstChild("Net")
-			if module then return require(module) end
-			return nil
-		end)
-		if ok and net then
-			local remoteOk, remote = pcall(function() return net:RemoteEvent("ColorDice/State") end)
-			if remoteOk and remote and remote:IsA("RemoteEvent") then return remote end
+	local function remoteAtPath(parent, path)
+		if not parent then return nil end
+		-- Some games use a literal slash in the RemoteEvent name; others use
+		-- a folder hierarchy. Resolve both without requiring a yielding module.
+		local direct = parent:FindFirstChild(path)
+		if direct and direct:IsA("RemoteEvent") then return direct end
+		local current = parent
+		for segment in path:gmatch("[^/]+") do
+			current = current and current:FindFirstChild(segment)
+			if not current then return nil end
 		end
+		if current and current:IsA("RemoteEvent") then return current end
+		return nil
+	end
+	local function findStateRemote()
+		local packages = ReplicatedStorage:FindFirstChild("Packages")
+		local net = packages and packages:FindFirstChild("Net")
+		local paths = { "RE_ColorDice/State", "RE/ColorDice/State", "ColorDice/State" }
+		if net then
+			for _, path in ipairs(paths) do
+				local remote = remoteAtPath(net, path)
+				if remote then return remote end
+			end
+		end
+		-- Fallback for games that expose the remote through another Net layout.
+		-- This is only an Instance scan; no RemoteFunction is invoked.
 		local scanOk, remote = pcall(function()
 			for _, object in ipairs(ReplicatedStorage:GetDescendants()) do
-				if object:IsA("RemoteEvent") and object.Name == "ColorDice/State" then return object end
-				if object:IsA("RemoteEvent") and object.Name == "State"
-					and object.Parent and object.Parent.Name == "ColorDice" then return object end
+				if object:IsA("RemoteEvent") then
+					for _, path in ipairs(paths) do
+						if object.Name == path then return object end
+					end
+					if object.Name == "State" then
+						local parent = object.Parent
+						if parent and parent.Name == "RE_ColorDice" then return object end
+						if parent and parent.Name == "ColorDice" then
+							local grandparent = parent.Parent
+							if grandparent and (grandparent.Name == "RE" or grandparent.Name == "Net") then
+								return object
+							end
+						end
+					end
+				end
 			end
 			return nil
 		end)
@@ -9019,7 +9063,10 @@ do
 	end
 
 	local function renderHistory()
-		if not historyScroll or not historyContent then return end
+		if not historyScroll or not historyContent then
+			historyDirty = false
+			return
+		end
 		local visible = 0
 		for rowIndex = 1, VISIBLE_HISTORY do
 			local row = historyRows[rowIndex]
@@ -9067,22 +9114,35 @@ do
 		end
 		historyContent.Size = UDim2.new(1, 0, 0, contentHeight)
 		historyScroll.CanvasSize = UDim2.fromOffset(0, contentHeight)
+		historyDirty = false
 	end
 
 	render = function()
-		if not predictorWindow then
-			renderHistory()
-			return
-		end
+		if not predictorWindow then return end
 		local phase = currentState and currentState.Phase or nil
-		if phase == "Color" then lastOutcome, lastResultSignature = nil, nil end
+		local ready = phase == "Ready"
+		local picking = phase == "Color" or phase == "Pick"
+		if ready or picking then lastOutcome, lastResultSignature = nil, nil end
 		local liveOutcome = nil
-		if currentState and phase ~= "Color" then liveOutcome = resultOutcome(currentState) end
+		if currentState and not ready and not picking then liveOutcome = resultOutcome(currentState) end
 		local displayOutcome = liveOutcome or lastOutcome
 		local pickedName = pickedColor(currentState)
-		local prompt = pickedName and buildAIPrompt(pickedName) or nil
+		-- Use the exact prompt captured on Ready; history may change before Pick.
+		local prompt = (ready or picking) and roundPrompt or nil
 		local resultCurrent = prompt and aiResult ~= nil and aiResultSignature == prompt
-		local suggestion = resultCurrent and aiResult or nil
+		local suggestionFromAI = resultCurrent and not aiResultFallback and aiResult or nil
+		local fallbackSuggestion = resultCurrent and aiResultFallback and aiResult or nil
+		local aiTransportAvailable = (HttpService and type(HttpService.RequestAsync) == "function")
+			or (game and type(game.HttpGet) == "function") or false
+		local aiAttemptCurrent = aiAttemptSignature == prompt
+		local aiAttemptsExhausted = aiAttemptCurrent and aiAttemptCount >= AI_MAX_ATTEMPTS
+			and not aiPending and not aiRetryScheduled
+		-- A provisional random color must not flash while an AI request is active.
+		local aiWaiting = (ready or picking) and prompt and not suggestionFromAI
+			and aiTransportAvailable and aiAttemptCurrent
+			and (aiPending or aiRetryScheduled)
+			and not aiAttemptsExhausted
+		local visibleSuggestion = suggestionFromAI or (not aiWaiting and fallbackSuggestion) or nil
 
 		if displayOutcome then
 			local won = displayOutcome == "win"
@@ -9094,26 +9154,51 @@ do
 			recommendationLabel.TextSize = 22
 			local recordedKey = currentState and resultKey(currentState) or nil
 			currentLabel.Text = recordedKey and seenResults[recordedKey] and "Result saved to history" or "Result shown"
-		elseif phase == "Color" then
+		elseif ready then
+			statusLabel.Text, statusLabel.TextColor3 = suggestionFromAI and "AI READY" or "READY", theme.a
+			recommendationLabel.TextSize = 20
+			if aiWaiting then
+				recommendationLabel.Text, recommendationLabel.TextColor3 = "WAITING FOR AI…", MIST
+				currentLabel.Text = "Preparing AI answer"
+			elseif visibleSuggestion then
+				recommendationLabel.Text = visibleSuggestion:upper()
+				recommendationLabel.TextColor3 = COLOR_RGB[visibleSuggestion] or theme.a
+				currentLabel.Text = suggestionFromAI and "Answer ready for pick" or "Local fallback — no AI answer"
+			else
+				recommendationLabel.Text, recommendationLabel.TextColor3 = "—", MIST
+				currentLabel.Text = "Preparing AI answer"
+			end
+		elseif picking then
 			statusLabel.TextColor3 = theme.a
 			recommendationLabel.TextSize = 20
-			if pickedName then
+			if aiWaiting then
+				-- Never present a provisional color as the answer while waiting.
+				statusLabel.Text = pickedName and "PICK CONFIRMED" or "CHOOSE A COLOR"
+				recommendationLabel.Text, recommendationLabel.TextColor3 = "WAITING FOR AI…", MIST
+				currentLabel.Text = pickedName and ("Your pick: " .. pickedName) or "Only AI answer"
+			elseif pickedName then
 				statusLabel.Text = "PICK CONFIRMED"
-				if suggestion then
-					-- Keep the interface color-only; AI and fallback stay hidden.
-					recommendationLabel.Text = suggestion:upper()
-					recommendationLabel.TextColor3 = COLOR_RGB[suggestion] or theme.a
+				if visibleSuggestion then
+					recommendationLabel.Text = visibleSuggestion:upper()
+					recommendationLabel.TextColor3 = COLOR_RGB[visibleSuggestion] or theme.a
+					currentLabel.Text = fallbackSuggestion and ("Local fallback — your pick: " .. pickedName)
+						or ("Your pick: " .. pickedName)
 				else
-					-- Confirmation must never leave a blank/waiting color card.
+					-- Never leave a blank color card if no round prompt is available.
 					recommendationLabel.Text = pickedName:upper()
 					recommendationLabel.TextColor3 = COLOR_RGB[pickedName] or WHITE
+					currentLabel.Text = "Your pick: " .. pickedName
 				end
-				currentLabel.Text = "Your pick: " .. pickedName
 			else
 				statusLabel.Text = "CHOOSE A COLOR"
-				recommendationLabel.Text = "—"
-				recommendationLabel.TextColor3 = MIST
-				currentLabel.Text = "Pick a color"
+				if visibleSuggestion then
+					recommendationLabel.Text = visibleSuggestion:upper()
+					recommendationLabel.TextColor3 = COLOR_RGB[visibleSuggestion] or theme.a
+					currentLabel.Text = fallbackSuggestion and "Local fallback — pick a color" or "AI answer — pick a color"
+				else
+					recommendationLabel.Text, recommendationLabel.TextColor3 = "—", MIST
+					currentLabel.Text = "Pick a color"
+				end
 			end
 		elseif phase == "Rolling" then
 			statusLabel.Text, statusLabel.TextColor3 = "ROUND IN PROGRESS", WHITE
@@ -9131,15 +9216,13 @@ do
 			local icon = colorIcons[color]
 			if icon then
 				-- Only the actual pick is highlighted; no win-rate recommendation.
-				local active = (phase == "Color" or phase == "Rolling") and pickedName == color
+				local active = (phase == "Color" or phase == "Pick" or phase == "Rolling") and pickedName == color
 				icon.object.BackgroundTransparency = active and 0.05 or 0.62
 				icon.ring.Transparency = active and 0.05 or 0.75
 				icon.ring.Thickness = active and 2 or 1
 				icon.label.TextColor3 = active and icon.foreground or WHITE
 			end
 		end
-		-- History is secondary: a history GUI error must not hide the picked color.
-		renderHistory()
 	end
 
 	local function layoutPredictor(force)
@@ -9296,9 +9379,8 @@ do
 		uiConnect(UIS.InputEnded, function(input)
 			if dragActive and (input == dragActive or input.UserInputType == Enum.UserInputType.MouseButton1) then dragActive = nil end
 		end)
-		uiConnect(RunService.RenderStepped, function() layoutPredictor(false) end)
 		layoutPredictor(true)
-		render()
+		queueRender()
 	end
 
 	local function onState(state)
@@ -9309,14 +9391,18 @@ do
 		local phase = state.Phase
 		local gameId = resultKey(state)
 		local gameChanged = gameId ~= previousGameId and (gameId ~= nil or previousGameId ~= nil)
-		if gameChanged or phase ~= "Color" or (phase == "Color" and previousPhase ~= "Color") then
+		local ready = phase == "Ready"
+		local picking = phase == "Color" or phase == "Pick"
+		local newRound = gameChanged or (ready and previousPhase ~= "Ready")
+			or (picking and previousPhase ~= "Ready" and previousPhase ~= "Color" and previousPhase ~= "Pick")
+		if newRound then
 			resetAI()
 			lastConfirmation = nil
 		end
-		if phase == "Color" or (gameId and lastGameId and gameId ~= lastGameId) then
+		if ready or picking or gameChanged then
 			lastOutcome, lastResultSignature = nil, nil
 		end
-		local outcome = phase ~= "Color" and resultOutcome(state) or nil
+		local outcome = not ready and not picking and resultOutcome(state) or nil
 		if outcome then
 			local key = resultKey(state)
 			if not key or not seenResults[key] then recordResult(state) end
@@ -9324,26 +9410,20 @@ do
 			if signature ~= lastResultSignature then
 				lastResultSignature, lastOutcome = signature, outcome
 				local message = outcome == "win" and "YOU WON" or outcome == "loss" and "YOU LOST" or "DRAW"
-				toast(message, true)
+				queueToast(message, true)
 			end
 		end
 		if gameId then lastGameId = gameId end
 
-		-- A request is made only after a color has been confirmed by Picked.
-		local pickedName = pickedColor(state)
-		if phase == "Color" and not pickedName and lastConfirmation ~= nil then
-			lastConfirmation = nil
-			resetAI()
-		end
-		if phase == "Color" and pickedName then
-			local confirmation = (gameId or "unknown") .. "|" .. pickedName
+		if ready then
+			-- Prefetch once per round. Pick never starts another AI request.
+			local confirmation = "ready|" .. tostring(gameId or "unknown")
 			if confirmation ~= lastConfirmation then
 				lastConfirmation = confirmation
-				resetAI()
-				requestAIRecommendation(buildAIPrompt(pickedName), pickedName)
+				requestAIRecommendation(buildAIPrompt())
 			end
 		end
-		render()
+		queueRender()
 	end
 	local function attachState()
 		disconnectState()
@@ -9353,37 +9433,78 @@ do
 			local remote = findStateRemote()
 			if remote then
 				stateConnection = remote.OnClientEvent:Connect(onState)
+				retryQueued = false
 				return
 			end
-			task.delay(2, tryAttach)
+			-- Only the timer changes Lua state. The next main-menu frame retries
+			-- the Instance scan on the same UI thread as the other menu updates.
+			retryAt = os.clock() + 2
+			retryQueued = true
 		end
 		tryAttach()
 	end
+
+	local function flushPredictorUI()
+		if building then return end
+		if revealQueued then
+			revealQueued = false
+			if type(setState) == "function" then
+				setState("window")
+			elseif window then
+				window.Visible = true
+			end
+		end
+		if retryQueued and os.clock() >= retryAt then
+			retryQueued = false
+			if enabled and predictorWindow and not stateConnection then attachState() end
+		end
+		if syncQueued then
+			syncQueued = false
+			if enabled then
+				if not predictorWindow then
+					ensureWindow()
+					attachState()
+				elseif not stateConnection then
+					attachState()
+				end
+			elseif predictorWindow then
+				closePredictor()
+			end
+		end
+		if predictorWindow then layoutPredictor(false) end
+		if renderQueued then
+			renderQueued = false
+			render()
+		end
+		-- History is secondary and is updated only after the color render.
+		if historyDirty then renderHistory() end
+		if #toastQueue > 0 then
+			local queued = toastQueue
+			toastQueue = {}
+			for _, item in ipairs(queued) do toast(item.message, item.important) end
+		end
+	end
+	Internal._dicePredictorFlush = flushPredictorUI
+	Internal._dicePredictorStart = function()
+		building = false
+		-- addToggle may have applied a saved value before setState existed.
+		-- Queue the reveal explicitly instead of relying on that earlier call.
+		revealQueued = enabled
+		if enabled then syncQueued = true end
+		queueRender()
+	end
+
 	local function setPredictorEnabled(on)
 		on = on == true
 		Flags.dicePredictor = on
-		if on then
-			if type(setState) == "function" then
-				setState("window")
-			else
-				-- addToggle applies saved values while build() is still running.
-				-- The final build flush initializes the predictor on the build thread.
-				return
-			end
-			if window then window.Visible = true end
-		end
+		if not building then revealQueued = on end
 		if on == enabled and (not on or predictorWindow) then
-			render()
+			queueRender()
 			return
 		end
 		enabled = on
-		if on then
-			ensureWindow()
-			attachState()
-		else
-			closePredictor()
-		end
-		render()
+		syncQueued = true
+		queueRender()
 	end
 	Internal.dicePredictor = setPredictorEnabled
 	table.insert(cleanups, function()
@@ -9439,11 +9560,12 @@ do
 		lastConfirmation = nil
 		history, seenResults = {}, {}
 		Flags.dicePredictorHistory = history
+		historyDirty = true
 		save()
-		render()
-		toast("Predictor history cleared", true)
+		queueRender()
+		queueToast("Predictor history cleared", true)
 	end)
-	render()
+	queueRender()
 end
 
 -- Server --------------------------------------------------------------------
@@ -10408,6 +10530,7 @@ end)
 local frames, last, started = 0, os.clock(), os.clock()
 connect(RunService.RenderStepped, function(step)
 	step = step or 0.016
+	if Internal._dicePredictorFlush then Internal._dicePredictorFlush() end
 	frames = frames + 1
 	local now = os.clock()
 	if not lagMode() then
@@ -10555,8 +10678,13 @@ selectPage(home)
 fit()
 env.HISANNO_Close = unload
 intro()
+-- The initial predictor render is deferred to the main menu's RenderStepped
+-- callback; all subsequent Instance/GUI writes use that same queue.
 if type(Internal.dicePredictor) == "function" then
 	Internal.dicePredictor(Flags.dicePredictor == true)
+end
+if type(Internal._dicePredictorStart) == "function" then
+	Internal._dicePredictorStart()
 end
 end
 build()
