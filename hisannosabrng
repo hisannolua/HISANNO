@@ -9070,8 +9070,10 @@ do
 	end
 
 	render = function()
-		renderHistory()
-		if not predictorWindow then return end
+		if not predictorWindow then
+			renderHistory()
+			return
+		end
 		local phase = currentState and currentState.Phase or nil
 		if phase == "Color" then lastOutcome, lastResultSignature = nil, nil end
 		local liveOutcome = nil
@@ -9136,6 +9138,8 @@ do
 				icon.label.TextColor3 = active and icon.foreground or WHITE
 			end
 		end
+		-- History is secondary: a history GUI error must not hide the picked color.
+		renderHistory()
 	end
 
 	local function layoutPredictor(force)
@@ -9363,7 +9367,7 @@ do
 				setState("window")
 			else
 				-- addToggle applies saved values while build() is still running.
-				task.defer(function() setPredictorEnabled(Flags.dicePredictor == true) end)
+				-- The final build flush initializes the predictor on the build thread.
 				return
 			end
 			if window then window.Visible = true end
@@ -10551,5 +10555,8 @@ selectPage(home)
 fit()
 env.HISANNO_Close = unload
 intro()
+if type(Internal.dicePredictor) == "function" then
+	Internal.dicePredictor(Flags.dicePredictor == true)
+end
 end
 build()
