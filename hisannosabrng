@@ -9069,8 +9069,19 @@ do
 		local aiPrompt = buildAIPrompt(stats)
 		local suggestionFromAI = not noDataSuggestion and aiResult ~= nil and aiResultSignature == aiPrompt
 		local suggestion = suggestionFromAI and aiResult or localSuggestion
+		local aiAttemptCurrent = aiAttemptSignature == aiPrompt
+		local aiAttemptsExhausted = aiAttemptCurrent and aiAttemptCount >= AI_MAX_ATTEMPTS
+			and not aiPending and not aiRetryScheduled
+		local aiTransportAvailable = (HttpService and type(HttpService.RequestAsync) == "function")
+			or (game and type(game.HttpGet) == "function") or false
+		-- Do not flash the local recommendation while the first AI answer is
+		-- still pending. After retries are exhausted, the local fallback returns.
+		local aiWaiting = phase == "Color" and not noDataSuggestion and not suggestionFromAI
+			and aiTransportAvailable and not aiAttemptsExhausted
 		local suggestionText, suggestionColor
-		if noDataSuggestion then
+		if aiWaiting then
+			suggestionText, suggestionColor = "ОЖИДАЮ AI…", MIST
+		elseif noDataSuggestion then
 			suggestionText, suggestionColor = "ВЫБОР ЗА ТОБОЙ", theme.a
 		else
 			local prettySuggestion = suggestion:gsub(", ", " / ")
@@ -9079,7 +9090,7 @@ do
 			suggestionColor = COLOR_RGB[first] or theme.a
 		end
 		local suggestedColors = {}
-		if not noDataSuggestion then
+		if not noDataSuggestion and not aiWaiting then
 			for candidate in suggestion:gmatch("[^,]+") do
 				candidate = candidate:match("^%s*(.-)%s*$")
 				if colorName(candidate) then suggestedColors[candidate] = true end
@@ -9102,7 +9113,13 @@ do
 		elseif phase == "Color" then
 			statusLabel.TextColor3 = theme.a
 			recommendationLabel.TextSize = 20
-			if pickedName then
+			if aiWaiting then
+				-- AI-first: never flash the local color while the answer is pending.
+				statusLabel.Text = pickedName and "ПИК ВЫБРАН" or "ЗАПРОС К AI"
+				recommendationLabel.Text = "ОЖИДАЮ AI…"
+				recommendationLabel.TextColor3 = MIST
+				currentLabel.Text = pickedName and ("Твой пик: " .. pickedName) or "Только ответ AI"
+			elseif pickedName then
 				statusLabel.Text = "ПИК ВЫБРАН"
 				if noDataSuggestion then
 					-- Without enough history there is no recommendation to show;
