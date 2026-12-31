@@ -9770,9 +9770,7 @@ function Internal.fpsBoost(on)
 		boost = { shadows = Lighting.GlobalShadows, effects = {} }
 		pcall(function() Lighting.GlobalShadows = false end)
 		for _, effect in ipairs(Lighting:GetChildren()) do
-			-- Do not disable a game's post effects; only HISANNO-owned effects are safe.
-			if (effect:IsA("PostEffect") or effect:IsA("BlendEffect")) and effect ~= blur
-				and string.find(effect.Name, "HISANNO", 1, true) and effect.Enabled then
+			if (effect:IsA("PostEffect") or effect:IsA("BlendEffect")) and effect ~= blur and effect.Enabled then
 				table.insert(boost.effects, { effect = effect, enabled = effect.Enabled })
 				pcall(function() effect.Enabled = false end)
 			end
@@ -9789,7 +9787,8 @@ function Internal.fpsCap(value)
 	if setfpscap and tonumber(value) then setfpscap(tonumber(value)) end
 end
 
-do -- No Texture: world textures only; GUI and gameplay interface are protected
+do -- No Texture: workspace, replicated models and PlayerGui/viewport
+	local GRAY = Color3.fromRGB(128, 128, 128)
 	local saved, animationSaved, hooked = {}, {}, {}
 	local watchers, animationHooks = {}, {}
 	local roots, rootSet = {}, {}
@@ -9803,19 +9802,8 @@ do -- No Texture: world textures only; GUI and gameplay interface are protected
 	end
 	addRoot(workspace)
 	addRoot(ReplicatedStorage)
-	-- Never scan PlayerGui: game UI, HISANNO and BillboardGui tags stay intact.
-
-	local function isProtectedGui(object)
-		local current = object
-		while current do
-			if current:IsA("GuiObject") or current:IsA("ScreenGui") or current:IsA("BillboardGui")
-				or current:IsA("SurfaceGui") or current:IsA("PlayerGui") then
-				return true
-			end
-			current = current.Parent
-		end
-		return false
-	end
+	addRoot(root)
+	addRoot(LP:FindFirstChildOfClass("PlayerGui"))
 
 	local function set(object, property, value)
 		pcall(function()
@@ -9828,19 +9816,15 @@ do -- No Texture: world textures only; GUI and gameplay interface are protected
 				original.seen[property] = true
 				original.values[property] = object[property]
 			end
-			-- Repeated scans must not rewrite an unchanged property: on solid
-			-- models even redundant appearance writes can retrigger fidelity work.
-			if object[property] ~= value then object[property] = value end
+			object[property] = value
 		end)
 	end
 
 	local function applyTexture(object)
-		-- PartOperation includes Union/Negate/Intersect solid models. Writing
-		-- their material properties can make Roblox recalculate RenderFidelity,
-		-- which is not writable during Run-Time. Leave solid geometry alone.
-		if object:IsA("PartOperation") then return end
-		-- Keep BasePart colors; remove world textures/material response only.
+		-- Include living models and brainrots: color/material changes are local
+		-- and every original value is restored when this mode is switched off.
 		if object:IsA("BasePart") then
+			set(object, "Color", GRAY)
 			set(object, "Material", Enum.Material.SmoothPlastic)
 			set(object, "Reflectance", 0)
 		end
@@ -9859,7 +9843,22 @@ do -- No Texture: world textures only; GUI and gameplay interface are protected
 			set(object, "Texture", "")
 			if Content and Content.none then set(object, "TextureContent", Content.none) end
 		end
-		-- GUI objects, images, videos and ViewportFrames are deliberately untouched.
+		if object:IsA("GuiObject") then
+			-- This also covers images and models hosted by ViewportFrame in PlayerGui.
+			set(object, "BackgroundColor3", GRAY)
+			set(object, "BackgroundTransparency", 0)
+		end
+		if object:IsA("ImageLabel") or object:IsA("ImageButton") then
+			set(object, "Image", "")
+			set(object, "ImageTransparency", 1)
+			if Content and Content.none then set(object, "ImageContent", Content.none) end
+		elseif object:IsA("VideoFrame") then
+			set(object, "Video", "")
+			if Content and Content.none then set(object, "VideoContent", Content.none) end
+		elseif object:IsA("ViewportFrame") then
+			set(object, "Ambient", GRAY)
+			set(object, "LightColor", GRAY)
+		end
 	end
 
 	local function stopTrack(track)
@@ -9896,7 +9895,6 @@ do -- No Texture: world textures only; GUI and gameplay interface are protected
 
 	local function process(object)
 		pcall(function()
-			if isProtectedGui(object) then return end
 			applyTexture(object)
 			hookAnimations(object)
 			if object:IsA("AnimationTrack") then stopTrack(object) end
@@ -9929,9 +9927,7 @@ do -- No Texture: world textures only; GUI and gameplay interface are protected
 		for object, original in pairs(saved) do
 			for property in pairs(original.seen) do
 				local value = original.values[property]
-				pcall(function()
-					if object[property] ~= value then object[property] = value end
-				end)
+				pcall(function() object[property] = value end)
 			end
 		end
 		saved = {}
@@ -10013,7 +10009,7 @@ do -- Anti Lag, Ultra Mode: всё возвращается при выключ�
 			local original = store[object] or {}
 			if original[property] == nil then original[property] = object[property] end
 			store[object] = original
-			if object[property] ~= value then object[property] = value end
+			object[property] = value
 		end)
 	end
 	local apply = {
@@ -10024,19 +10020,21 @@ do -- Anti Lag, Ultra Mode: всё возвращается при выключ�
 			end
 		end,
 		ultra = function(object)
-			-- Performance only: never hide players, accessories, lights or GUI.
-			-- Solid models also have runtime-restricted geometry fidelity.
-			if object:IsA("BasePart") and not object:IsA("PartOperation") then
+			if object:IsA("Light") or object:IsA("Beam") then
+				set("ultra", object, "Enabled", false)
+			elseif object:IsA("BasePart") then
 				set("ultra", object, "CastShadow", false)
+				local owner = object.Parent
+				if owner and owner:IsA("Accessory") and owner.Parent ~= LP.Character then
+					set("ultra", object, "Transparency", 1) -- аксессуары других игроков
+				end
 			end
 		end,
 	}
 	local function restore(kind)
 		for object, original in pairs(saved[kind]) do
 			for property, value in pairs(original) do
-				pcall(function()
-					if object[property] ~= value then object[property] = value end
-				end)
+				pcall(function() object[property] = value end)
 			end
 		end
 		saved[kind] = {}
