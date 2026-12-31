@@ -505,6 +505,7 @@ pcall(function()
 	blur = new("BlurEffect", { Name = "HISANNO_Blur", Size = 0, Parent = Lighting })
 end)
 local state = "intro"
+local viewTransition = 0
 local function updateBlur()
 	if blur then tween(blur, { Size = (state == "window" and Flags.blur and not lagMode()) and 14 or 0 }, 0.35) end
 end
@@ -9772,7 +9773,9 @@ function Internal.fpsBoost(on)
 		boost = { shadows = Lighting.GlobalShadows, effects = {} }
 		pcall(function() Lighting.GlobalShadows = false end)
 		for _, effect in ipairs(Lighting:GetChildren()) do
-			if (effect:IsA("PostEffect") or effect:IsA("BlendEffect")) and effect ~= blur and effect.Enabled then
+			-- Do not disable a game's post effects; only HISANNO-owned effects are safe.
+			if (effect:IsA("PostEffect") or effect:IsA("BlendEffect")) and effect ~= blur
+				and string.find(effect.Name, "HISANNO", 1, true) and effect.Enabled then
 				table.insert(boost.effects, { effect = effect, enabled = effect.Enabled })
 				pcall(function() effect.Enabled = false end)
 			end
@@ -9789,8 +9792,7 @@ function Internal.fpsCap(value)
 	if setfpscap and tonumber(value) then setfpscap(tonumber(value)) end
 end
 
-do -- No Texture: workspace, replicated models and PlayerGui/viewport
-	local GRAY = Color3.fromRGB(128, 128, 128)
+do -- No Texture: world textures only; GUI and gameplay interface are protected
 	local saved, animationSaved, hooked = {}, {}, {}
 	local watchers, animationHooks = {}, {}
 	local roots, rootSet = {}, {}
@@ -9804,8 +9806,19 @@ do -- No Texture: workspace, replicated models and PlayerGui/viewport
 	end
 	addRoot(workspace)
 	addRoot(ReplicatedStorage)
-	addRoot(root)
-	addRoot(LP:FindFirstChildOfClass("PlayerGui"))
+	-- Never scan PlayerGui: game UI, HISANNO and BillboardGui tags stay intact.
+
+	local function isProtectedGui(object)
+		local current = object
+		while current do
+			if current:IsA("GuiObject") or current:IsA("ScreenGui") or current:IsA("BillboardGui")
+				or current:IsA("SurfaceGui") or current:IsA("PlayerGui") then
+				return true
+			end
+			current = current.Parent
+		end
+		return false
+	end
 
 	local function set(object, property, value)
 		pcall(function()
@@ -9818,15 +9831,19 @@ do -- No Texture: workspace, replicated models and PlayerGui/viewport
 				original.seen[property] = true
 				original.values[property] = object[property]
 			end
-			object[property] = value
+			-- Repeated scans must not rewrite an unchanged property: on solid
+			-- models even redundant appearance writes can retrigger fidelity work.
+			if object[property] ~= value then object[property] = value end
 		end)
 	end
 
 	local function applyTexture(object)
-		-- Include living models and brainrots: color/material changes are local
-		-- and every original value is restored when this mode is switched off.
+		-- PartOperation includes Union/Negate/Intersect solid models. Writing
+		-- their material properties can make Roblox recalculate RenderFidelity,
+		-- which is not writable during Run-Time. Leave solid geometry alone.
+		if object:IsA("PartOperation") then return end
+		-- Keep BasePart colors; remove world textures/material response only.
 		if object:IsA("BasePart") then
-			set(object, "Color", GRAY)
 			set(object, "Material", Enum.Material.SmoothPlastic)
 			set(object, "Reflectance", 0)
 		end
@@ -9845,22 +9862,7 @@ do -- No Texture: workspace, replicated models and PlayerGui/viewport
 			set(object, "Texture", "")
 			if Content and Content.none then set(object, "TextureContent", Content.none) end
 		end
-		if object:IsA("GuiObject") then
-			-- This also covers images and models hosted by ViewportFrame in PlayerGui.
-			set(object, "BackgroundColor3", GRAY)
-			set(object, "BackgroundTransparency", 0)
-		end
-		if object:IsA("ImageLabel") or object:IsA("ImageButton") then
-			set(object, "Image", "")
-			set(object, "ImageTransparency", 1)
-			if Content and Content.none then set(object, "ImageContent", Content.none) end
-		elseif object:IsA("VideoFrame") then
-			set(object, "Video", "")
-			if Content and Content.none then set(object, "VideoContent", Content.none) end
-		elseif object:IsA("ViewportFrame") then
-			set(object, "Ambient", GRAY)
-			set(object, "LightColor", GRAY)
-		end
+		-- GUI objects, images, videos and ViewportFrames are deliberately untouched.
 	end
 
 	local function stopTrack(track)
@@ -9897,6 +9899,7 @@ do -- No Texture: workspace, replicated models and PlayerGui/viewport
 
 	local function process(object)
 		pcall(function()
+			if isProtectedGui(object) then return end
 			applyTexture(object)
 			hookAnimations(object)
 			if object:IsA("AnimationTrack") then stopTrack(object) end
@@ -9929,7 +9932,9 @@ do -- No Texture: workspace, replicated models and PlayerGui/viewport
 		for object, original in pairs(saved) do
 			for property in pairs(original.seen) do
 				local value = original.values[property]
-				pcall(function() object[property] = value end)
+				pcall(function()
+					if object[property] ~= value then object[property] = value end
+				end)
 			end
 		end
 		saved = {}
@@ -10011,7 +10016,7 @@ do -- Anti Lag, Ultra Mode: всё возвращается при выключ�
 			local original = store[object] or {}
 			if original[property] == nil then original[property] = object[property] end
 			store[object] = original
-			object[property] = value
+			if object[property] ~= value then object[property] = value end
 		end)
 	end
 	local apply = {
@@ -10022,21 +10027,19 @@ do -- Anti Lag, Ultra Mode: всё возвращается при выключ�
 			end
 		end,
 		ultra = function(object)
-			if object:IsA("Light") or object:IsA("Beam") then
-				set("ultra", object, "Enabled", false)
-			elseif object:IsA("BasePart") then
+			-- Performance only: never hide players, accessories, lights or GUI.
+			-- Solid models also have runtime-restricted geometry fidelity.
+			if object:IsA("BasePart") and not object:IsA("PartOperation") then
 				set("ultra", object, "CastShadow", false)
-				local owner = object.Parent
-				if owner and owner:IsA("Accessory") and owner.Parent ~= LP.Character then
-					set("ultra", object, "Transparency", 1) -- аксессуары других игроков
-				end
 			end
 		end,
 	}
 	local function restore(kind)
 		for object, original in pairs(saved[kind]) do
 			for property, value in pairs(original) do
-				pcall(function() object[property] = value end)
+				pcall(function()
+					if object[property] ~= value then object[property] = value end
+				end)
 			end
 		end
 		saved[kind] = {}
@@ -10457,15 +10460,30 @@ local function show(target)
 	view.scale.Scale = baseScale * 0.6
 	tween(view.scale, { Scale = baseScale }, 0.38, Enum.EasingStyle.Back)
 end
-function setState(target)
-	if state == target or state == "intro" then return end
+setState = function(target)
+	if not views[target] then return end
+	viewTransition = viewTransition + 1
+	local generation = viewTransition
+	if state == target then
+		-- A repeated tap cancels older transitions and repairs visibility.
+		for viewName, view in pairs(views) do
+			if viewName ~= target then view.frame.Visible = false end
+		end
+		views[target].frame.Visible = true
+		return
+	end
 	local previous = views[state]
 	state = target
 	updateBlur()
-	tween(previous.scale, { Scale = baseScale * 0.55 }, 0.16)
+	if previous then tween(previous.scale, { Scale = baseScale * 0.55 }, 0.16) end
 	task.delay(0.16, function()
-		previous.frame.Visible = false
-		if state == target then show(target) end
+		-- Only the latest transition may finish. Older callbacks must not
+		-- hide the window or reopen a minimized view after a rapid tap.
+		if generation ~= viewTransition then return end
+		for viewName, view in pairs(views) do
+			if viewName ~= target then view.frame.Visible = false end
+		end
+		show(target)
 	end)
 end
 
@@ -10630,7 +10648,14 @@ local function intro()
 		tween(layer, { BackgroundTransparency = 1 }, 0.25)
 		task.delay(0.24, function()
 			layer:Destroy()
-			state = Flags.autoHide and "logo" or "window"
+			-- A saved predictor is an additional view, never a reason to hide
+			-- the main HISANNO menu during startup. Preserve a view explicitly
+			-- requested while the splash was still visible.
+			if state == "intro" then
+				state = (Flags.autoHide and not Flags.dicePredictor) and "logo" or "window"
+			end
+			viewTransition = viewTransition + 1 -- cancel any splash-era transition
+			for viewName, view in pairs(views) do view.frame.Visible = viewName == state end
 			show(state)
 			updateBlur()
 			selectPage(home)
