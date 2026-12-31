@@ -8618,6 +8618,7 @@ do
 	local AI_ENDPOINT = "https://text.pollinations.ai/"
 	local AI_MODEL = "openai-fast"
 	local AI_REQUEST_INTERVAL, AI_MAX_ATTEMPTS, AI_HISTORY_SAMPLE = 30, 2, 6
+	local AI_RESPONSE_TIMEOUT = 5
 	local PANEL_SCALE, COLLAPSED_SCALE = 0.9, 0.78
 	local PANEL_WIDTH, PANEL_HEIGHT, COLLAPSED_HEIGHT = 300, 226, 52
 	local enabled, collapsed = false, false
@@ -8639,6 +8640,7 @@ do
 	local render, requestAIRecommendation
 	local aiSession = 0
 	local aiPending, aiRetryScheduled = false, false
+	local aiAttemptToken = nil
 	local aiLastAttemptAt = 0
 	local aiAttemptSignature, aiAttemptCount = nil, 0
 	local aiResult, aiResultSignature, aiResultFallback = nil, nil, false
@@ -8841,12 +8843,13 @@ do
 	local function resetAI()
 		aiSession = aiSession + 1
 		aiPending, aiRetryScheduled = false, false
+		aiAttemptToken = nil
 		aiAttemptSignature, aiAttemptCount = nil, 0
 		aiResult, aiResultSignature, aiResultFallback = nil, nil, false
 		-- Keep aiLastAttemptAt so a new round cannot bypass the request throttle.
 	end
 	local function setAIFallback(prompt)
-		if aiResultSignature == prompt then return end
+		if aiResult ~= nil and aiResultSignature == prompt then return end
 		aiResult = randomColor()
 		aiResultSignature = prompt
 		aiResultFallback = true
@@ -8863,11 +8866,9 @@ do
 		end)
 	end
 	local function finishAIFailure(prompt)
-		if aiAttemptCount >= AI_MAX_ATTEMPTS then
-			setAIFallback(prompt)
-		else
-			scheduleAIRetry()
-		end
+		-- Keep a color visible even while another attempt is pending.
+		setAIFallback(prompt)
+		if aiAttemptCount < AI_MAX_ATTEMPTS then scheduleAIRetry() end
 		if render then render() end
 	end
 
@@ -8876,14 +8877,17 @@ do
 		local pickedName = pickedColor(currentState)
 		if not pickedName then return end
 		if not prompt then prompt = buildAIPrompt(pickedName) end
-		if aiResult and aiResultSignature == prompt then return end
+		if aiResult and aiResultSignature == prompt and not aiResultFallback then return end
 		if aiAttemptSignature ~= prompt then
 			-- Invalidate an older request when the confirmed pick changes.
 			aiSession = aiSession + 1
 			aiPending, aiRetryScheduled = false, false
+			aiAttemptToken = nil
 			aiAttemptSignature, aiAttemptCount = prompt, 0
 			aiResult, aiResultSignature, aiResultFallback = nil, nil, false
 		end
+		-- Show a stable random color immediately; a fast AI answer can replace it.
+		setAIFallback(prompt)
 		if aiPending or aiRetryScheduled then return end
 		if aiAttemptCount >= AI_MAX_ATTEMPTS then
 			setAIFallback(prompt)
@@ -8909,6 +8913,18 @@ do
 		aiLastAttemptAt = now
 		aiPending = true
 		local session = aiSession
+		local token = {}
+		aiAttemptToken = token
+		task.delay(AI_RESPONSE_TIMEOUT, function()
+			if session ~= aiSession or aiAttemptToken ~= token or not aiPending then return end
+			-- Invalidate a late response and keep the random fallback visible.
+			aiAttemptToken = nil
+			aiSession = aiSession + 1
+			aiPending, aiRetryScheduled = false, false
+			aiAttemptCount = AI_MAX_ATTEMPTS
+			setAIFallback(prompt)
+			if render then render() end
+		end)
 		task.spawn(function()
 			local ok, body = pcall(function()
 				if canRequestAsync then
@@ -8927,7 +8943,8 @@ do
 				if canHttpGet then return game:HttpGet(url) end
 				error("Suggestion request failed", 0)
 			end)
-			if session ~= aiSession then return end
+			if session ~= aiSession or aiAttemptToken ~= token then return end
+			aiAttemptToken = nil
 			aiPending = false
 			if not enabled or not currentState or currentState.Phase ~= "Color" then return end
 			local currentPick = pickedColor(currentState)
@@ -8942,7 +8959,7 @@ do
 				-- Any of the six colors is valid; do not filter by win rate.
 				aiResult, aiResultSignature, aiResultFallback = color, prompt, false
 			else
-				aiResult, aiResultSignature, aiResultFallback = nil, nil, false
+				-- Keep the provisional random color while retrying.
 				finishAIFailure(prompt)
 				return
 			end
@@ -9064,7 +9081,6 @@ do
 		local prompt = pickedName and buildAIPrompt(pickedName) or nil
 		local resultCurrent = prompt and aiResult ~= nil and aiResultSignature == prompt
 		local suggestion = resultCurrent and aiResult or nil
-		local fallback = resultCurrent and aiResultFallback == true
 
 		if displayOutcome then
 			local won = displayOutcome == "win"
@@ -9082,14 +9098,15 @@ do
 			if pickedName then
 				statusLabel.Text = "PICK CONFIRMED"
 				if suggestion then
-					recommendationLabel.Text = (fallback and "RANDOM: " or "SUGGESTION: ") .. suggestion:upper()
+					-- Keep the interface color-only; AI and fallback stay hidden.
+					recommendationLabel.Text = suggestion:upper()
 					recommendationLabel.TextColor3 = COLOR_RGB[suggestion] or theme.a
-					currentLabel.Text = "Your pick: " .. pickedName
 				else
-					recommendationLabel.Text = "PICK: " .. pickedName:upper()
+					-- Confirmation must never leave a blank/waiting color card.
+					recommendationLabel.Text = pickedName:upper()
 					recommendationLabel.TextColor3 = COLOR_RGB[pickedName] or WHITE
-					currentLabel.Text = "Waiting for a suggestion…"
 				end
+				currentLabel.Text = "Your pick: " .. pickedName
 			else
 				statusLabel.Text = "CHOOSE A COLOR"
 				recommendationLabel.Text = "—"
