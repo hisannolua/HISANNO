@@ -8656,6 +8656,7 @@ do
 	local aiAttemptSignature, aiAttemptCount = nil, 0
 	local aiResult, aiResultSignature, aiResultFallback = nil, nil, false
 	local lastConfirmation, roundPrompt = nil, nil
+	local pickCaptured, pickCaptureName, pickPrompt, pickAnswer = false, nil, nil, nil
 
 	local function cleanText(value, maxLength)
 		value = tostring(value or ""):gsub("[\r\n\t]", " ")
@@ -8859,6 +8860,7 @@ do
 		aiAttemptSignature, aiAttemptCount = nil, 0
 		aiResult, aiResultSignature, aiResultFallback = nil, nil, false
 		roundPrompt = nil
+		pickCaptured, pickCaptureName, pickPrompt, pickAnswer = false, nil, nil, nil
 		-- Keep aiLastAttemptAt so a new round cannot bypass the request throttle.
 	end
 	local function setAIFallback(prompt)
@@ -9142,7 +9144,16 @@ do
 			and aiTransportAvailable and aiAttemptCurrent
 			and (aiPending or aiRetryScheduled)
 			and not aiAttemptsExhausted
-		local visibleSuggestion = suggestionFromAI or (not aiWaiting and fallbackSuggestion) or nil
+		local answerLocked = picking and pickedName and pickCaptured
+			and pickPrompt == prompt and pickCaptureName == pickedName
+		local pickedAnswer = answerLocked and pickAnswer or nil
+		local visibleSuggestion
+		if answerLocked then
+			-- Do not replace a pending/locked pick with a late AI response.
+			visibleSuggestion = pickedAnswer or (not aiWaiting and fallbackSuggestion) or nil
+		else
+			visibleSuggestion = suggestionFromAI or (not aiWaiting and fallbackSuggestion) or nil
+		end
 
 		if displayOutcome then
 			local won = displayOutcome == "win"
@@ -9187,7 +9198,7 @@ do
 					-- Never leave a blank color card if no round prompt is available.
 					recommendationLabel.Text = pickedName:upper()
 					recommendationLabel.TextColor3 = COLOR_RGB[pickedName] or WHITE
-					currentLabel.Text = "Your pick: " .. pickedName
+					currentLabel.Text = answerLocked and "No AI answer before pick" or ("Your pick: " .. pickedName)
 				end
 			else
 				statusLabel.Text = "CHOOSE A COLOR"
@@ -9414,6 +9425,19 @@ do
 			end
 		end
 		if gameId then lastGameId = gameId end
+
+		-- Lock the answer at the first confirmed pick. A response that arrives
+		-- afterward may finish its request, but is not retroactively a pre-Pick
+		-- recommendation. A changed pick gets a fresh capture.
+		local confirmedPick = pickedColor(state)
+		if picking and confirmedPick and (not pickCaptured or pickPrompt ~= roundPrompt
+			or pickCaptureName ~= confirmedPick) then
+			pickCaptured = true
+			pickCaptureName = confirmedPick
+			pickPrompt = roundPrompt
+			pickAnswer = roundPrompt and aiResult ~= nil and aiResultSignature == roundPrompt
+				and not aiResultFallback and aiResult or nil
+		end
 
 		if ready then
 			-- Prefetch once per round. Pick never starts another AI request.
