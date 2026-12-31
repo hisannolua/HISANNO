@@ -505,7 +505,6 @@ pcall(function()
 	blur = new("BlurEffect", { Name = "HISANNO_Blur", Size = 0, Parent = Lighting })
 end)
 local state = "intro"
-local viewTransition = 0
 local function updateBlur()
 	if blur then tween(blur, { Size = (state == "window" and Flags.blur and not lagMode()) and 14 or 0 }, 0.35) end
 end
@@ -734,7 +733,6 @@ local function pillButton(parent, caption, props) -- кнопка с гради�
 	local holder = frame(parent, 9, { BackgroundColor3 = OFF })
 	for key, value in pairs(props) do holder[key] = value end
 	local fill = gradient(holder, {})
-	local buttonBorder = stroke(holder, WHITE, 1, 0.72)
 	local label = text(holder, caption, 11, WHITE, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold, ZIndex = 2 })
 	local press = hit(holder, { Name = caption, ZIndex = 3 })
 	ripple(press)
@@ -742,8 +740,6 @@ local function pillButton(parent, caption, props) -- кнопка с гради�
 		holder.BackgroundColor3 = on and WHITE or OFF
 		fill.Color = on and accent() or ColorSequence.new(WHITE)
 		label.TextColor3 = on and theme.on or WHITE
-		buttonBorder.Color = on and theme.a or WHITE
-		buttonBorder.Transparency = on and 0.35 or 0.72
 	end
 	return press, style, label
 end
@@ -10461,30 +10457,15 @@ local function show(target)
 	view.scale.Scale = baseScale * 0.6
 	tween(view.scale, { Scale = baseScale }, 0.38, Enum.EasingStyle.Back)
 end
-setState = function(target)
-	if not views[target] then return end
-	viewTransition = viewTransition + 1
-	local generation = viewTransition
-	if state == target then
-		-- A repeated tap cancels older transitions and repairs visibility.
-		for viewName, view in pairs(views) do
-			if viewName ~= target then view.frame.Visible = false end
-		end
-		views[target].frame.Visible = true
-		return
-	end
+function setState(target)
+	if state == target or state == "intro" then return end
 	local previous = views[state]
 	state = target
 	updateBlur()
-	if previous then tween(previous.scale, { Scale = baseScale * 0.55 }, 0.16) end
+	tween(previous.scale, { Scale = baseScale * 0.55 }, 0.16)
 	task.delay(0.16, function()
-		-- Only the latest transition may finish. Older callbacks must not
-		-- hide the window or reopen a minimized view after a rapid tap.
-		if generation ~= viewTransition then return end
-		for viewName, view in pairs(views) do
-			if viewName ~= target then view.frame.Visible = false end
-		end
-		show(target)
+		previous.frame.Visible = false
+		if state == target then show(target) end
 	end)
 end
 
@@ -10649,14 +10630,7 @@ local function intro()
 		tween(layer, { BackgroundTransparency = 1 }, 0.25)
 		task.delay(0.24, function()
 			layer:Destroy()
-			-- A saved predictor is an additional view, never a reason to hide
-			-- the main HISANNO menu during startup. Preserve a view explicitly
-			-- requested while the splash was still visible.
-			if state == "intro" or Flags.dicePredictor then
-				state = (Flags.autoHide and not Flags.dicePredictor) and "logo" or "window"
-			end
-			viewTransition = viewTransition + 1 -- cancel any splash-era transition
-			for viewName, view in pairs(views) do view.frame.Visible = viewName == state end
+			state = Flags.autoHide and "logo" or "window"
 			show(state)
 			updateBlur()
 			selectPage(home)
