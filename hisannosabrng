@@ -8912,6 +8912,15 @@ do
 		queueRender()
 	end
 
+	-- A request started before the pick may finish afterwards. Fill only an
+	-- empty confirmed-pick lock; never replace an answer already captured.
+	local function fillLockedAnswer(color, prompt)
+		if not color or not currentState or not isPickPhase(currentState.Phase) then return end
+		if not pickCaptured or pickPrompt ~= prompt or roundPrompt ~= prompt or pickAnswer ~= nil then return end
+		if pickCaptureName ~= pickedColor(currentState) then return end
+		pickAnswer = color
+	end
+
 	requestAIRecommendation = function(prompt)
 		if not enabled or not currentState or not isPrePickPhase(currentState.Phase) then return end
 		-- Every request, including a retry, starts in the pre-pick Ready/Open
@@ -9005,6 +9014,7 @@ do
 			if color then
 				-- Any of the six colors is valid; do not filter by win rate.
 				aiResult, aiResultSignature = color, prompt
+				fillLockedAnswer(color, prompt)
 				print("[HISANNO Dice Predictor] valid response: " .. color)
 			else
 				if ok then
@@ -9171,7 +9181,7 @@ do
 			and pickPrompt == prompt and pickCaptureName == pickedName
 		local pickedAnswer = answerLocked and pickAnswer or nil
 		-- The AI recommendation is visible only after a confirmed pick. A late
-		-- response must not replace the answer locked at that first pick.
+		-- response may fill an empty lock, but never replaces a captured answer.
 		local visibleSuggestion = pickedAnswer
 
 		if displayOutcome then
@@ -9435,9 +9445,9 @@ do
 		end
 		if gameId then lastGameId = gameId end
 
-		-- Lock the answer at the first confirmed pick. A response that arrives
-		-- afterward may finish its request, but is not retroactively a pre-Pick
-		-- recommendation. A changed pick gets a fresh capture.
+		-- Lock the answer at the first confirmed pick. A response from the
+		-- pre-pick request may fill an empty lock afterward, but cannot replace
+		-- an answer already captured. A changed pick gets a fresh capture.
 		local confirmedPick = pickedColor(state)
 		if picking and confirmedPick and (not pickCaptured or pickPrompt ~= roundPrompt
 			or pickCaptureName ~= confirmedPick) then
