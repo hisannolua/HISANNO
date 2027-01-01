@@ -9176,14 +9176,14 @@ do
 			currentLabel.Text = "Connect to Color Dice"
 		end
 
-			for _, color in ipairs(COLORS) do
-				local icon = colorIcons[color]
-				if icon then
-					-- Light a valid recommendation and the real pick, never a fallback.
-					local recommended = picking and visibleSuggestion == color
-					local actualPick = (isPickPhase(phase) or phase == "Rolling") and pickedName == color
-					local active = recommended or actualPick
-					icon.object.BackgroundTransparency = active and 0.05 or 0.62
+		for _, color in ipairs(COLORS) do
+			local icon = colorIcons[color]
+			if icon then
+				-- Light a valid recommendation and the real pick, never a fallback.
+				local recommended = picking and visibleSuggestion == color
+				local actualPick = (isPickPhase(phase) or phase == "Rolling") and pickedName == color
+				local active = recommended or actualPick
+				icon.object.BackgroundTransparency = active and 0.05 or 0.62
 				icon.ring.Transparency = active and 0.05 or 0.75
 				icon.ring.Thickness = active and 2 or 1
 				icon.label.TextColor3 = active and icon.foreground or WHITE
