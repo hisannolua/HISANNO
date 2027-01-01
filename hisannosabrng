@@ -8674,6 +8674,11 @@ do
 		if cut then value = value:sub(1, cut - 1) end
 		return value
 	end
+	local function diagnosticText(value)
+		value = tostring(value or ""):gsub("[\r\n\t]", " ")
+		if #value > 240 then return value:sub(1, 240) .. "..." end
+		return value
+	end
 	local function colorName(value)
 		if type(value) == "string" and COLOR_SET[value] then return value end
 		return nil
@@ -8943,8 +8948,10 @@ do
 		aiPending = true
 		local session = aiSession
 		local token = {}
+		local responseStatus = nil
+		local transport = canRequestAsync and "RequestAsync" or "HttpGet"
 		aiAttemptToken = token
-		print("[HISANNO Dice Predictor] request started")
+		print("[HISANNO Dice Predictor] request started via " .. transport)
 		-- Do not discard a slow response after an arbitrary client timeout.
 		-- A new round or prompt still invalidates it through session/token.
 		task.spawn(function()
@@ -8954,6 +8961,7 @@ do
 						Url = url, Method = "GET",
 						Headers = { ["Accept"] = "text/plain", ["Cache-Control"] = "no-cache" },
 					})
+					responseStatus = response and response.StatusCode
 					if not response or not response.Success then
 						error(response and response.Body or "Suggestion request failed", 0)
 					end
@@ -8978,7 +8986,13 @@ do
 				aiResult, aiResultSignature = color, prompt
 				print("[HISANNO Dice Predictor] valid response: " .. color)
 			else
-				print("[HISANNO Dice Predictor] invalid or failed response")
+				if ok then
+					print("[HISANNO Dice Predictor] invalid response; status=" .. tostring(responseStatus)
+						.. "; body=" .. diagnosticText(body))
+				else
+					print("[HISANNO Dice Predictor] request failed; status=" .. tostring(responseStatus)
+						.. "; error=" .. diagnosticText(body))
+				end
 				finishAIFailure()
 				return
 			end
