@@ -344,7 +344,15 @@ local function click(button)
 end
 
 -- Значки (картинки, а если эксплойтер не умеет - простые буквы) --------------
-local LETTERS = { close = "X", minus = "-", chevron_down = "+", chevron_up = "-", send = ">", plus = "+" }
+local LETTERS = {
+	close = "X", minus = "-", chevron_down = "+", chevron_up = "-", send = ">", plus = "+",
+	home = "H", crown = "A", sniper = "S", dots = "M", server = "V", chat = "C",
+	sliders = "S", disk = "D", refresh = "R", shuffle = "X", bolt = "B", bag = "B",
+	eye = "E", screen = "S", bell = "B", key = "K",
+}
+local function glyphFor(name)
+	return LETTERS[name] or tostring(name or "?"):sub(1, 1):upper()
+end
 
 local function icon(parent, name, size, x, y, color)
 	local place = { Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(size, size) }
@@ -354,10 +362,12 @@ local function icon(parent, name, size, x, y, color)
 		object.ImageColor3 = color
 		return object
 	end
-	if LETTERS[name] then
+	local glyph = glyphFor(name)
+	if glyph ~= "" then
 		place.Font = Enum.Font.GothamBold
 		place.TextXAlignment = Enum.TextXAlignment.Center
-		local object = text(parent, LETTERS[name], size, color, place)
+		place.TextYAlignment = Enum.TextYAlignment.Center
+		local object = text(parent, glyph, size, color, place)
 		return object
 	end
 	place.BackgroundTransparency = 1
@@ -383,7 +393,7 @@ local function setIcon(object, name)
 	if object:IsA("ImageLabel") then
 		object.Image = asset("i_" .. name)
 	elseif object:IsA("TextLabel") then
-		object.Text = LETTERS[name]
+		object.Text = glyphFor(name)
 	end
 end
 
