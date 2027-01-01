@@ -8860,7 +8860,10 @@ do
 		if #recent > 0 then
 			table.insert(lines, "Recent anonymous results: " .. table.concat(recent, "; "))
 		end
-		return table.concat(lines, "\n")
+		-- Classic GET places this prompt in the URL path. Percent-encoded line
+		-- breaks can be rejected by Roblox/executor HTTP stacks, so keep the
+		-- prompt single-line while preserving the same instructions and data.
+		return table.concat(lines, " ")
 	end
 
 	-- Accept exactly one color, optionally surrounded by quotes/punctuation.
@@ -8951,7 +8954,7 @@ do
 		local responseStatus = nil
 		local transport = canRequestAsync and "RequestAsync" or "HttpGet"
 		aiAttemptToken = token
-		print("[HISANNO Dice Predictor] request started via " .. transport)
+		print("[HISANNO Dice Predictor] request started via " .. transport .. "; url=" .. url)
 		-- Do not discard a slow response after an arbitrary client timeout.
 		-- A new round or prompt still invalidates it through session/token.
 		task.spawn(function()
@@ -8984,7 +8987,8 @@ do
 					responseStatus = nil
 					transport = "HttpGet fallback"
 				else
-					ok, body = false, "RequestAsync 404; HttpGet: " .. diagnosticText(fallbackBody)
+					ok, body = false, "RequestAsync 404: " .. diagnosticText(body)
+						.. "; HttpGet: " .. diagnosticText(fallbackBody)
 				end
 			end
 			if session ~= aiSession or aiAttemptToken ~= token then return end
@@ -9163,16 +9167,12 @@ do
 		local pickedName = pickedColor(currentState)
 		-- Use the exact prompt captured on Ready; history may change before Pick.
 		local prompt = (ready or picking) and roundPrompt or nil
-		local resultCurrent = prompt and aiResult ~= nil and aiResultSignature == prompt
-		local suggestionFromAI = resultCurrent and aiResult or nil
 		local answerLocked = picking and pickedName and pickCaptured
 			and pickPrompt == prompt and pickCaptureName == pickedName
 		local pickedAnswer = answerLocked and pickAnswer or nil
-		local visibleSuggestion = suggestionFromAI
-		if answerLocked then
-			-- A late response must not replace the answer locked at the first pick.
-			visibleSuggestion = pickedAnswer
-		end
+		-- The AI recommendation is visible only after a confirmed pick. A late
+		-- response must not replace the answer locked at that first pick.
+		local visibleSuggestion = pickedAnswer
 
 		if displayOutcome then
 			local won = displayOutcome == "win"
