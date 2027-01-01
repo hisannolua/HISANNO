@@ -8904,9 +8904,17 @@ do
 			if requestAIRecommendation then requestAIRecommendation() end
 		end)
 	end
-	local function finishAIFailure()
-		-- No response means no color. Retry only while still in a pre-pick phase.
-		if currentState and isPrePickPhase(currentState.Phase) and aiAttemptCount < AI_MAX_ATTEMPTS then
+	local function finishAIFailure(status, body)
+		local text = tostring(body or "")
+		local limited = tostring(status) == "402" or tostring(status) == "429"
+			or text:find("HTTP 402", 1, true) ~= nil or text:find("HTTP 429", 1, true) ~= nil
+			or text:find("Free limit reached", 1, true) ~= nil
+		if limited then
+			-- A daily or rate limit will not be fixed by another immediate request.
+			-- Exhaust this prompt's attempts; never invent a fallback color.
+			aiAttemptCount = AI_MAX_ATTEMPTS
+		elseif currentState and isPrePickPhase(currentState.Phase) and aiAttemptCount < AI_MAX_ATTEMPTS then
+			-- Other failures retry only while still in a pre-pick phase.
 			scheduleAIRetry()
 		end
 		queueRender()
@@ -9024,7 +9032,7 @@ do
 					print("[HISANNO Dice Predictor] request failed; status=" .. tostring(responseStatus)
 						.. "; error=" .. diagnosticText(body))
 				end
-				finishAIFailure()
+				finishAIFailure(responseStatus, body)
 				return
 			end
 			queueRender()
