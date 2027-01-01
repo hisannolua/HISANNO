@@ -8809,6 +8809,11 @@ do
 		if type(picked) == "table" then picked = picked.Color or picked.Name end
 		return colorName(picked)
 	end
+	local function isPrePickPhase(phase)
+		-- ColorDiceClient uses Open for its pre-pick lobby. Keep Ready support
+		-- for State producers that expose it, but never request during Color/Pick.
+		return phase == "Ready" or phase == "Open"
+	end
 
 	-- Only colors and outcomes are sent. Names, game IDs and timestamps stay local.
 	local function buildAIPrompt(pickedName)
@@ -8884,16 +8889,16 @@ do
 		-- Keep a color visible even while another attempt is pending.
 		setAIFallback(prompt)
 		-- Pick must not start another request, including a delayed retry.
-		if currentState and currentState.Phase == "Ready" and aiAttemptCount < AI_MAX_ATTEMPTS then
+		if currentState and isPrePickPhase(currentState.Phase) and aiAttemptCount < AI_MAX_ATTEMPTS then
 			scheduleAIRetry()
 		end
 		queueRender()
 	end
 
 	requestAIRecommendation = function(prompt)
-		if not enabled or not currentState or currentState.Phase ~= "Ready" then return end
-		-- Every request, including a retry, starts during Ready. An in-flight
-		-- response may finish during Color/Pick without starting new work.
+		if not enabled or not currentState or not isPrePickPhase(currentState.Phase) then return end
+		-- Every request, including a retry, starts in the pre-pick Ready/Open
+		-- phase. An in-flight response may finish during Color/Pick without new work.
 		prompt = prompt or roundPrompt or buildAIPrompt()
 		roundPrompt = prompt
 		if aiResult and aiResultSignature == prompt and not aiResultFallback then return end
@@ -9122,7 +9127,7 @@ do
 	render = function()
 		if not predictorWindow then return end
 		local phase = currentState and currentState.Phase or nil
-		local ready = phase == "Ready"
+		local ready = isPrePickPhase(phase)
 		local picking = phase == "Color" or phase == "Pick"
 		if ready or picking then lastOutcome, lastResultSignature = nil, nil end
 		local liveOutcome = nil
@@ -9398,14 +9403,20 @@ do
 		if not enabled or type(state) ~= "table" then return end
 		local previousPhase = currentState and currentState.Phase or nil
 		local previousGameId = lastGameId
+		-- Compare with the immediately preceding payload, not an older known Id.
+		if currentState then previousGameId = resultKey(currentState) end
 		currentState = state
 		local phase = state.Phase
 		local gameId = resultKey(state)
 		local gameChanged = gameId ~= previousGameId and (gameId ~= nil or previousGameId ~= nil)
-		local ready = phase == "Ready"
+		local ready = isPrePickPhase(phase)
+		local previousReady = isPrePickPhase(previousPhase)
 		local picking = phase == "Color" or phase == "Pick"
-		local newRound = gameChanged or (ready and previousPhase ~= "Ready")
-			or (picking and previousPhase ~= "Ready" and previousPhase ~= "Color" and previousPhase ~= "Pick")
+		-- A missing Id is not evidence of a new round. Only two known, different
+		-- Ids reset an in-progress pick; Id may appear on the pick update.
+		local idMissingDuringPick = picking and (previousGameId == nil or gameId == nil)
+		local newRound = (gameChanged and not idMissingDuringPick) or (ready and not previousReady)
+			or (picking and not previousReady and previousPhase ~= "Color" and previousPhase ~= "Pick")
 		if newRound then
 			resetAI()
 			lastConfirmation = nil
