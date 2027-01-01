@@ -8655,7 +8655,7 @@ do
 	local aiLastAttemptAt = 0
 	local aiAttemptSignature, aiAttemptCount = nil, 0
 	local aiResult, aiResultSignature = nil, nil
-	local lastConfirmation, roundPrompt = nil, nil
+	local lastConfirmation, roundPrompt, roundNonce = nil, nil, nil
 	local pickCaptured, pickCaptureName, pickPrompt, pickAnswer = false, nil, nil, nil
 
 	local function cleanText(value, maxLength)
@@ -8820,11 +8820,19 @@ do
 		return phase == "Color" or phase == "Pick" or phase == "Pick Color"
 	end
 
-	-- Only colors and outcomes are sent. Names, game IDs and timestamps stay local.
+	-- Only colors, outcomes and a local round nonce are sent. Names, game IDs
+	-- and timestamps stay local. The nonce prevents a previous round's cached
+	-- answer from being reused when the visible history has not changed.
 	local function buildAIPrompt(pickedName)
+		if not roundNonce then
+			local ok, now = pcall(function() return tick() end)
+			if not ok or type(now) ~= "number" then now = os.time() + os.clock() end
+			roundNonce = tostring(now) .. "-" .. tostring(aiSession)
+		end
 		local lines = {
 			"Choose exactly one color for the next Color Dice round: Yellow, Red, Blue, Purple, Orange, Green.",
 			"Past results do not guarantee future outcomes. Do not use percentages or win rates. Return only the color.",
+			"Round reference: " .. roundNonce,
 		}
 		if pickedName then table.insert(lines, "Confirmed pick: " .. pickedName) end
 		local recent = {}
@@ -8840,20 +8848,17 @@ do
 		return table.concat(lines, "\n")
 	end
 
-	-- Accept one unambiguous color. Never display a raw model response.
+	-- Accept exactly one color, optionally surrounded by quotes/punctuation.
+	-- Error pages and explanatory text are never treated as recommendations.
 	local function parseAIResponse(body)
 		if type(body) ~= "string" or #body > 512 then return nil end
-		local found = nil
-		for word in body:gmatch("[A-Za-z]+") do
-			local lower = word:lower()
-			for _, color in ipairs(COLORS) do
-				if lower == color:lower() then
-					if found and found ~= color then return nil end
-					found = color
-				end
-			end
+		local word = body:match("^%s*(.-)%s*$")
+		word = word:gsub("^[\"']", ""):gsub("[\"']$", ""):gsub("[.!?]+$", "")
+		if not word:match("^[A-Za-z]+$") then return nil end
+		for _, color in ipairs(COLORS) do
+			if word:lower() == color:lower() then return color end
 		end
-		return found
+		return nil
 	end
 	local function urlEncode(value)
 		return (value:gsub("([^A-Za-z0-9_%-%.~])", function(char)
@@ -8866,7 +8871,7 @@ do
 		aiAttemptToken = nil
 		aiAttemptSignature, aiAttemptCount = nil, 0
 		aiResult, aiResultSignature = nil, nil
-		roundPrompt = nil
+		roundPrompt, roundNonce = nil, nil
 		pickCaptured, pickCaptureName, pickPrompt, pickAnswer = false, nil, nil, nil
 		-- Keep aiLastAttemptAt so a new round cannot bypass the request throttle.
 	end
@@ -8929,6 +8934,7 @@ do
 		local session = aiSession
 		local token = {}
 		aiAttemptToken = token
+		print("[HISANNO Dice Predictor] request started")
 		-- Do not discard a slow response after an arbitrary client timeout.
 		-- A new round or prompt still invalidates it through session/token.
 		task.spawn(function()
@@ -8960,7 +8966,9 @@ do
 			if color then
 				-- Any of the six colors is valid; do not filter by win rate.
 				aiResult, aiResultSignature = color, prompt
+				print("[HISANNO Dice Predictor] valid response: " .. color)
 			else
+				print("[HISANNO Dice Predictor] invalid or failed response")
 				finishAIFailure()
 				return
 			end
@@ -9153,12 +9161,14 @@ do
 				-- No valid answer means no recommendation, never a substituted color.
 				recommendationLabel.Text, recommendationLabel.TextColor3 = "—", MIST
 			end
-			currentLabel.Text = pickedName and ("Your pick: " .. pickedName) or "Pick a color"
+			-- The guidance line is not a recommendation either. Do not repeat
+			-- the picked color there when no valid AI answer exists.
+			currentLabel.Text = visibleSuggestion and pickedName and ("Your pick: " .. pickedName) or "Pick a color"
 		elseif phase == "Rolling" then
 			statusLabel.Text, statusLabel.TextColor3 = "ROUND IN PROGRESS", WHITE
 			recommendationLabel.Text, recommendationLabel.TextColor3 = "—", MIST
 			recommendationLabel.TextSize = 16
-			currentLabel.Text = pickedName and ("Your pick: " .. pickedName) or "Round in progress"
+			currentLabel.Text = "Round in progress"
 		else
 			statusLabel.Text, statusLabel.TextColor3 = "READY", MIST
 			recommendationLabel.Text, recommendationLabel.TextColor3 = "—", MIST
@@ -9351,11 +9361,17 @@ do
 		local previousReady = isPrePickPhase(previousPhase)
 		local picking = isPickPhase(phase)
 		local previousPicking = isPickPhase(previousPhase)
-		-- A missing Id is not evidence of a new round. Only two known, different
-		-- Ids reset an in-progress pick; Id may appear on the pick update.
+		-- Open -> Color may legitimately gain an Id; preserve that prefetch.
+		-- Losing an Id, or gaining one after picking has started, is ambiguous:
+		-- invalidate the answer instead of risking a color from another round.
+		local idAppeared = previousGameId == nil and gameId ~= nil
+		local idDisappeared = previousGameId ~= nil and gameId == nil
 		local idMissingDuringPick = picking and (previousGameId == nil or gameId == nil)
-		local newRound = (gameChanged and not idMissingDuringPick) or (ready and not previousReady)
-			or (picking and not previousReady and not previousPicking)
+		local expectedPrePickIdAppearance = idAppeared and previousReady and (ready or picking)
+		local uncertainPickIdChange = picking and not previousReady and (idAppeared or idDisappeared)
+		local newRound = ((gameChanged and not idMissingDuringPick) and not expectedPrePickIdAppearance)
+			or (ready and not previousReady) or (picking and not previousReady and not previousPicking)
+			or idDisappeared or uncertainPickIdChange
 		if newRound then
 			resetAI()
 			lastConfirmation = nil
@@ -9459,6 +9475,7 @@ do
 	end
 	Internal._dicePredictorFlush = flushPredictorUI
 	Internal._dicePredictorStart = function()
+		print("[HISANNO Dice Predictor] started")
 		building = false
 		-- addToggle may have applied a saved value before setState existed.
 		-- Queue the reveal explicitly instead of relying on that earlier call.
