@@ -8814,6 +8814,11 @@ do
 		-- for State producers that expose it, but never request during Color/Pick.
 		return phase == "Ready" or phase == "Open"
 	end
+	local function isPickPhase(phase)
+		-- Color is the pick screen used by ColorDiceClient. Accept the explicit
+		-- Pick Color name as well for State producers that use it.
+		return phase == "Color" or phase == "Pick" or phase == "Pick Color"
+	end
 
 	-- Only colors and outcomes are sent. Names, game IDs and timestamps stay local.
 	local function buildAIPrompt(pickedName)
@@ -8910,7 +8915,7 @@ do
 			aiAttemptSignature, aiAttemptCount = prompt, 0
 			aiResult, aiResultSignature, aiResultFallback = nil, nil, false
 		end
-		-- Show a stable random color immediately; a fast AI answer can replace it.
+		-- Keep a stable provisional value internally; a fast hosted response can replace it.
 		setAIFallback(prompt)
 		if aiPending or aiRetryScheduled then return end
 		if aiAttemptCount >= AI_MAX_ATTEMPTS then
@@ -9128,7 +9133,7 @@ do
 		if not predictorWindow then return end
 		local phase = currentState and currentState.Phase or nil
 		local ready = isPrePickPhase(phase)
-		local picking = phase == "Color" or phase == "Pick"
+		local picking = isPickPhase(phase)
 		if ready or picking then lastOutcome, lastResultSignature = nil, nil end
 		local liveOutcome = nil
 		if currentState and not ready and not picking then liveOutcome = resultOutcome(currentState) end
@@ -9171,50 +9176,37 @@ do
 			local recordedKey = currentState and resultKey(currentState) or nil
 			currentLabel.Text = recordedKey and seenResults[recordedKey] and "Result saved to history" or "Result shown"
 		elseif ready then
-			statusLabel.Text, statusLabel.TextColor3 = suggestionFromAI and "AI READY" or "READY", theme.a
+			-- The recommendation is revealed only on the pick screen. Until
+			-- then keep the card neutral, even if the answer is already cached.
+			statusLabel.Text, statusLabel.TextColor3 = "READY", theme.a
 			recommendationLabel.TextSize = 20
-			if aiWaiting then
-				recommendationLabel.Text, recommendationLabel.TextColor3 = "WAITING FOR AI…", MIST
-				currentLabel.Text = "Preparing AI answer"
-			elseif visibleSuggestion then
-				recommendationLabel.Text = visibleSuggestion:upper()
-				recommendationLabel.TextColor3 = COLOR_RGB[visibleSuggestion] or theme.a
-				currentLabel.Text = suggestionFromAI and "Answer ready for pick" or "Local fallback — no AI answer"
-			else
-				recommendationLabel.Text, recommendationLabel.TextColor3 = "—", MIST
-				currentLabel.Text = "Preparing AI answer"
-			end
+			recommendationLabel.Text, recommendationLabel.TextColor3 = "—", MIST
+			currentLabel.Text = "Choose a color when ready"
 		elseif picking then
 			statusLabel.TextColor3 = theme.a
 			recommendationLabel.TextSize = 20
-			if aiWaiting then
-				-- Never present a provisional color as the answer while waiting.
-				statusLabel.Text = pickedName and "PICK CONFIRMED" or "CHOOSE A COLOR"
-				recommendationLabel.Text, recommendationLabel.TextColor3 = "WAITING FOR AI…", MIST
-				currentLabel.Text = pickedName and ("Your pick: " .. pickedName) or "Only AI answer"
+			statusLabel.Text = pickedName and "PICK CONFIRMED" or "CHOOSE A COLOR"
+			if aiWaiting and not visibleSuggestion then
+				-- A pending answer must not expose a provisional color.
+				recommendationLabel.Text, recommendationLabel.TextColor3 = "—", MIST
+				currentLabel.Text = pickedName and ("Your pick: " .. pickedName) or "Pick a color"
 			elseif pickedName then
-				statusLabel.Text = "PICK CONFIRMED"
 				if visibleSuggestion then
 					recommendationLabel.Text = visibleSuggestion:upper()
 					recommendationLabel.TextColor3 = COLOR_RGB[visibleSuggestion] or theme.a
-					currentLabel.Text = fallbackSuggestion and ("Local fallback — your pick: " .. pickedName)
-						or ("Your pick: " .. pickedName)
 				else
-					-- Never leave a blank color card if no round prompt is available.
 					recommendationLabel.Text = pickedName:upper()
 					recommendationLabel.TextColor3 = COLOR_RGB[pickedName] or WHITE
-					currentLabel.Text = answerLocked and "No AI answer before pick" or ("Your pick: " .. pickedName)
 				end
+				currentLabel.Text = "Your pick: " .. pickedName
 			else
-				statusLabel.Text = "CHOOSE A COLOR"
 				if visibleSuggestion then
 					recommendationLabel.Text = visibleSuggestion:upper()
 					recommendationLabel.TextColor3 = COLOR_RGB[visibleSuggestion] or theme.a
-					currentLabel.Text = fallbackSuggestion and "Local fallback — pick a color" or "AI answer — pick a color"
 				else
 					recommendationLabel.Text, recommendationLabel.TextColor3 = "—", MIST
-					currentLabel.Text = "Pick a color"
 				end
+				currentLabel.Text = "Pick a color"
 			end
 		elseif phase == "Rolling" then
 			statusLabel.Text, statusLabel.TextColor3 = "ROUND IN PROGRESS", WHITE
@@ -9232,7 +9224,7 @@ do
 			local icon = colorIcons[color]
 			if icon then
 				-- Only the actual pick is highlighted; no win-rate recommendation.
-				local active = (phase == "Color" or phase == "Pick" or phase == "Rolling") and pickedName == color
+				local active = (isPickPhase(phase) or phase == "Rolling") and pickedName == color
 				icon.object.BackgroundTransparency = active and 0.05 or 0.62
 				icon.ring.Transparency = active and 0.05 or 0.75
 				icon.ring.Thickness = active and 2 or 1
@@ -9411,12 +9403,13 @@ do
 		local gameChanged = gameId ~= previousGameId and (gameId ~= nil or previousGameId ~= nil)
 		local ready = isPrePickPhase(phase)
 		local previousReady = isPrePickPhase(previousPhase)
-		local picking = phase == "Color" or phase == "Pick"
+		local picking = isPickPhase(phase)
+		local previousPicking = isPickPhase(previousPhase)
 		-- A missing Id is not evidence of a new round. Only two known, different
 		-- Ids reset an in-progress pick; Id may appear on the pick update.
 		local idMissingDuringPick = picking and (previousGameId == nil or gameId == nil)
 		local newRound = (gameChanged and not idMissingDuringPick) or (ready and not previousReady)
-			or (picking and not previousReady and previousPhase ~= "Color" and previousPhase ~= "Pick")
+			or (picking and not previousReady and not previousPicking)
 		if newRound then
 			resetAI()
 			lastConfirmation = nil
