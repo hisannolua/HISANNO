@@ -8654,7 +8654,7 @@ do
 	local aiAttemptToken = nil
 	local aiLastAttemptAt = 0
 	local aiAttemptSignature, aiAttemptCount = nil, 0
-	local aiResult, aiResultSignature, aiResultFallback = nil, nil, false
+	local aiResult, aiResultSignature = nil, nil
 	local lastConfirmation, roundPrompt = nil, nil
 	local pickCaptured, pickCaptureName, pickPrompt, pickAnswer = false, nil, nil, nil
 
@@ -8860,24 +8860,15 @@ do
 			return string.format("%%%02X", string.byte(char))
 		end))
 	end
-	local function randomColor()
-		return COLORS[math.random(1, #COLORS)]
-	end
 	local function resetAI()
 		aiSession = aiSession + 1
 		aiPending, aiRetryScheduled = false, false
 		aiAttemptToken = nil
 		aiAttemptSignature, aiAttemptCount = nil, 0
-		aiResult, aiResultSignature, aiResultFallback = nil, nil, false
+		aiResult, aiResultSignature = nil, nil
 		roundPrompt = nil
 		pickCaptured, pickCaptureName, pickPrompt, pickAnswer = false, nil, nil, nil
 		-- Keep aiLastAttemptAt so a new round cannot bypass the request throttle.
-	end
-	local function setAIFallback(prompt)
-		if aiResult ~= nil and aiResultSignature == prompt then return end
-		aiResult = randomColor()
-		aiResultSignature = prompt
-		aiResultFallback = true
 	end
 	local function scheduleAIRetry()
 		if aiRetryScheduled or aiAttemptCount >= AI_MAX_ATTEMPTS then return end
@@ -8890,10 +8881,8 @@ do
 			if requestAIRecommendation then requestAIRecommendation() end
 		end)
 	end
-	local function finishAIFailure(prompt)
-		-- Keep a color visible even while another attempt is pending.
-		setAIFallback(prompt)
-		-- Pick must not start another request, including a delayed retry.
+	local function finishAIFailure()
+		-- No response means no color. Retry only while still in a pre-pick phase.
 		if currentState and isPrePickPhase(currentState.Phase) and aiAttemptCount < AI_MAX_ATTEMPTS then
 			scheduleAIRetry()
 		end
@@ -8906,27 +8895,23 @@ do
 		-- phase. An in-flight response may finish during Color/Pick without new work.
 		prompt = prompt or roundPrompt or buildAIPrompt()
 		roundPrompt = prompt
-		if aiResult and aiResultSignature == prompt and not aiResultFallback then return end
+		if aiResult and aiResultSignature == prompt then return end
 		if aiAttemptSignature ~= prompt then
 			-- Invalidate an older request when the round/prompt changes.
 			aiSession = aiSession + 1
 			aiPending, aiRetryScheduled = false, false
 			aiAttemptToken = nil
 			aiAttemptSignature, aiAttemptCount = prompt, 0
-			aiResult, aiResultSignature, aiResultFallback = nil, nil, false
+			aiResult, aiResultSignature = nil, nil
 		end
-		-- Keep a stable provisional value internally; a fast hosted response can replace it.
-		setAIFallback(prompt)
 		if aiPending or aiRetryScheduled then return end
 		if aiAttemptCount >= AI_MAX_ATTEMPTS then
-			setAIFallback(prompt)
 			queueRender()
 			return
 		end
 		local canHttpGet = game and type(game.HttpGet) == "function"
 		local canRequestAsync = HttpService and type(HttpService.RequestAsync) == "function"
 		if not canHttpGet and not canRequestAsync then
-			setAIFallback(prompt)
 			queueRender()
 			return
 		end
@@ -8946,12 +8931,11 @@ do
 		aiAttemptToken = token
 		task.delay(AI_RESPONSE_TIMEOUT, function()
 			if session ~= aiSession or aiAttemptToken ~= token or not aiPending then return end
-			-- Invalidate a late response and keep the random fallback visible.
+			-- Invalidate a late response. Without a valid answer there is no color.
 			aiAttemptToken = nil
 			aiSession = aiSession + 1
 			aiPending, aiRetryScheduled = false, false
 			aiAttemptCount = AI_MAX_ATTEMPTS
-			setAIFallback(prompt)
 			queueRender()
 		end)
 		task.spawn(function()
@@ -8985,10 +8969,9 @@ do
 			local color = ok and parseAIResponse(body) or nil
 			if color then
 				-- Any of the six colors is valid; do not filter by win rate.
-				aiResult, aiResultSignature, aiResultFallback = color, prompt, false
+				aiResult, aiResultSignature = color, prompt
 			else
-				-- Keep the provisional random color while retrying.
-				finishAIFailure(prompt)
+				finishAIFailure()
 				return
 			end
 			queueRender()
@@ -9142,27 +9125,14 @@ do
 		-- Use the exact prompt captured on Ready; history may change before Pick.
 		local prompt = (ready or picking) and roundPrompt or nil
 		local resultCurrent = prompt and aiResult ~= nil and aiResultSignature == prompt
-		local suggestionFromAI = resultCurrent and not aiResultFallback and aiResult or nil
-		local fallbackSuggestion = resultCurrent and aiResultFallback and aiResult or nil
-		local aiTransportAvailable = (HttpService and type(HttpService.RequestAsync) == "function")
-			or (game and type(game.HttpGet) == "function") or false
-		local aiAttemptCurrent = aiAttemptSignature == prompt
-		local aiAttemptsExhausted = aiAttemptCurrent and aiAttemptCount >= AI_MAX_ATTEMPTS
-			and not aiPending and not aiRetryScheduled
-		-- A provisional random color must not flash while an AI request is active.
-		local aiWaiting = (ready or picking) and prompt and not suggestionFromAI
-			and aiTransportAvailable and aiAttemptCurrent
-			and (aiPending or aiRetryScheduled)
-			and not aiAttemptsExhausted
+		local suggestionFromAI = resultCurrent and aiResult or nil
 		local answerLocked = picking and pickedName and pickCaptured
 			and pickPrompt == prompt and pickCaptureName == pickedName
 		local pickedAnswer = answerLocked and pickAnswer or nil
-		local visibleSuggestion
+		local visibleSuggestion = suggestionFromAI
 		if answerLocked then
-			-- Do not replace a pending/locked pick with a late AI response.
-			visibleSuggestion = pickedAnswer or (not aiWaiting and fallbackSuggestion) or nil
-		else
-			visibleSuggestion = suggestionFromAI or (not aiWaiting and fallbackSuggestion) or nil
+			-- A late response must not replace the answer locked at the first pick.
+			visibleSuggestion = pickedAnswer
 		end
 
 		if displayOutcome then
@@ -9186,28 +9156,14 @@ do
 			statusLabel.TextColor3 = theme.a
 			recommendationLabel.TextSize = 20
 			statusLabel.Text = pickedName and "PICK CONFIRMED" or "CHOOSE A COLOR"
-			if aiWaiting and not visibleSuggestion then
-				-- A pending answer must not expose a provisional color.
-				recommendationLabel.Text, recommendationLabel.TextColor3 = "—", MIST
-				currentLabel.Text = pickedName and ("Your pick: " .. pickedName) or "Pick a color"
-			elseif pickedName then
-				if visibleSuggestion then
-					recommendationLabel.Text = visibleSuggestion:upper()
-					recommendationLabel.TextColor3 = COLOR_RGB[visibleSuggestion] or theme.a
-				else
-					recommendationLabel.Text = pickedName:upper()
-					recommendationLabel.TextColor3 = COLOR_RGB[pickedName] or WHITE
-				end
-				currentLabel.Text = "Your pick: " .. pickedName
+			if visibleSuggestion then
+				recommendationLabel.Text = visibleSuggestion:upper()
+				recommendationLabel.TextColor3 = COLOR_RGB[visibleSuggestion] or theme.a
 			else
-				if visibleSuggestion then
-					recommendationLabel.Text = visibleSuggestion:upper()
-					recommendationLabel.TextColor3 = COLOR_RGB[visibleSuggestion] or theme.a
-				else
-					recommendationLabel.Text, recommendationLabel.TextColor3 = "—", MIST
-				end
-				currentLabel.Text = "Pick a color"
+				-- No valid answer means no recommendation, never a substituted color.
+				recommendationLabel.Text, recommendationLabel.TextColor3 = "—", MIST
 			end
+			currentLabel.Text = pickedName and ("Your pick: " .. pickedName) or "Pick a color"
 		elseif phase == "Rolling" then
 			statusLabel.Text, statusLabel.TextColor3 = "ROUND IN PROGRESS", WHITE
 			recommendationLabel.Text, recommendationLabel.TextColor3 = "—", MIST
@@ -9439,8 +9395,7 @@ do
 			pickCaptured = true
 			pickCaptureName = confirmedPick
 			pickPrompt = roundPrompt
-			pickAnswer = roundPrompt and aiResult ~= nil and aiResultSignature == roundPrompt
-				and not aiResultFallback and aiResult or nil
+			pickAnswer = roundPrompt and aiResult ~= nil and aiResultSignature == roundPrompt and aiResult or nil
 		end
 
 		if ready then
