@@ -8970,6 +8970,23 @@ do
 				if canHttpGet then return game:HttpGet(url) end
 				error("Suggestion request failed", 0)
 			end)
+			-- Some executors expose RequestAsync but return 404 for this GET.
+			-- Use the other Roblox HTTP API only for that specific failure and
+			-- only while the original pre-pick request is still current. Never
+			-- start a fallback request after Color/Pick or bypass a 402 limit.
+			if not ok and canRequestAsync and canHttpGet and tostring(responseStatus) == "404"
+				and session == aiSession and aiAttemptToken == token and enabled
+				and currentState and isPrePickPhase(currentState.Phase) and roundPrompt == prompt then
+				print("[HISANNO Dice Predictor] RequestAsync 404; trying HttpGet while pre-pick")
+				local fallbackOk, fallbackBody = pcall(function() return game:HttpGet(url) end)
+				if fallbackOk then
+					ok, body = true, fallbackBody
+					responseStatus = nil
+					transport = "HttpGet fallback"
+				else
+					ok, body = false, "RequestAsync 404; HttpGet: " .. diagnosticText(fallbackBody)
+				end
+			end
 			if session ~= aiSession or aiAttemptToken ~= token then return end
 			aiAttemptToken = nil
 			aiPending = false
