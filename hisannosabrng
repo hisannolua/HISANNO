@@ -8616,9 +8616,9 @@ do
 	-- The endpoint is anonymous and rate-limited. Keep requests bounded and
 	-- never treat a previous win as a guarantee for the next round.
 	local AI_ENDPOINT = "https://text.pollinations.ai/"
-	local AI_MODEL = "openai-fast"
-	local AI_REQUEST_INTERVAL, AI_MAX_ATTEMPTS, AI_HISTORY_SAMPLE = 30, 2, 6
-	local AI_RESPONSE_TIMEOUT = 5
+	-- Classic text GET uses the service's current default model. Its anonymous
+	-- endpoint allows one request per network every 45 seconds.
+	local AI_REQUEST_INTERVAL, AI_MAX_ATTEMPTS, AI_HISTORY_SAMPLE = 45, 2, 6
 	local PANEL_SCALE, COLLAPSED_SCALE = 0.9, 0.78
 	local PANEL_WIDTH, PANEL_HEIGHT, COLLAPSED_HEIGHT = 300, 226, 52
 	local enabled, collapsed = false, false
@@ -8922,36 +8922,26 @@ do
 			return
 		end
 
-		local url = AI_ENDPOINT .. urlEncode(prompt) .. "?model=" .. AI_MODEL
+		local url = AI_ENDPOINT .. urlEncode(prompt)
 		aiAttemptCount = aiAttemptCount + 1
 		aiLastAttemptAt = now
 		aiPending = true
 		local session = aiSession
 		local token = {}
 		aiAttemptToken = token
-		task.delay(AI_RESPONSE_TIMEOUT, function()
-			if session ~= aiSession or aiAttemptToken ~= token or not aiPending then return end
-			-- Invalidate a late response. Without a valid answer there is no color.
-			aiAttemptToken = nil
-			aiSession = aiSession + 1
-			aiPending, aiRetryScheduled = false, false
-			aiAttemptCount = AI_MAX_ATTEMPTS
-			queueRender()
-		end)
+		-- Do not discard a slow response after an arbitrary client timeout.
+		-- A new round or prompt still invalidates it through session/token.
 		task.spawn(function()
 			local ok, body = pcall(function()
 				if canRequestAsync then
-					local requestOk, responseBody = pcall(function()
-						local response = HttpService:RequestAsync({
-							Url = url, Method = "GET",
-							Headers = { ["Accept"] = "text/plain", ["Cache-Control"] = "no-cache" },
-						})
-						if not response or not response.Success then
-							error(response and response.Body or "Suggestion request failed", 0)
-						end
-						return response.Body
-					end)
-					if requestOk then return responseBody end
+					local response = HttpService:RequestAsync({
+						Url = url, Method = "GET",
+						Headers = { ["Accept"] = "text/plain", ["Cache-Control"] = "no-cache" },
+					})
+					if not response or not response.Success then
+						error(response and response.Body or "Suggestion request failed", 0)
+					end
+					return response.Body
 				end
 				if canHttpGet then return game:HttpGet(url) end
 				error("Suggestion request failed", 0)
